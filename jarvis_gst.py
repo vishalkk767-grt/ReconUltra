@@ -509,16 +509,16 @@ def to_excel_download(matched, missing, extra, tol=2.0, period_start=None):
     ws_r.write('A3', 'Amount Tolerance (Rs) - editable', txt)
     ws_r.write_blank('B3', None, txt)
     ws_r.write_number('C3', float(tol), inp)
-    ws_r.write('D3', 'Isse badalne par saari sheets ka Status / ITC auto-update hoga. Galat value sahi karo, sab recalc ho jayega.', note)
+    ws_r.write('D3', 'Changing this value automatically updates Status and ITC across all sheets. Correct any value and everything recalculates.', note)
 
-    ws_r.write('A4', 'Previous Period check - Period Start Date (khaali = OFF)', txt)
+    ws_r.write('A4', 'Previous Period check - Period Start Date (blank = OFF)', txt)
     ws_r.write_blank('B4', None, txt)
     inp_d = wb.add_format({'bold': True, 'font_color': '#0000FF', 'bg_color': '#FFFF00', 'border': 1, 'num_format': 'dd-mm-yyyy'})
     if period_start is not None:
         ws_r.write_datetime('C4', pd.Timestamp(period_start).to_pydatetime(), inp_d)
     else:
         ws_r.write_blank('C4', None, inp_d)
-    ws_r.write('D4', 'Is date se pehle ki 2B invoices (jo books se match nahi hui) "Previous Period" dikhengi. Date hata do to OFF.', note)
+    ws_r.write('D4', 'Unmatched GSTR-2B invoices dated before this date are shown as "Previous Period". Clear the date to turn this feature OFF.', note)
 
     ws_r.write('A5', 'ITC Summary', sec)
     for c, h in enumerate(['Particulars', 'IGST', 'CGST', 'SGST', 'Total']):
@@ -647,8 +647,8 @@ with st.sidebar:
     max_date_gap = st.number_input("Max Date Gap for Fallback Match (Days)", min_value=0, max_value=30, value=2, step=1,
                                    help="If Invoice Numbers differ, match only if date gap is within these days")
     st.markdown("### Previous Period (optional)")
-    prev_on = st.checkbox("2B me purani date ki invoices ko 'Previous Period' flag karo", value=False,
-                          help="ON: Period Start se pehle ki 2B invoices jo books se match nahi hui, 'Previous Period' status me jayengi")
+    prev_on = st.checkbox("Flag older GSTR-2B invoices as 'Previous Period'", value=False,
+                          help="When enabled, GSTR-2B invoices dated before the Period Start Date that do not match Books are marked 'Previous Period' and reported separately.")
     period_start = None
     if prev_on:
         period_start = st.date_input("Period Start Date (e.g. 01-04-2026)", format="DD/MM/YYYY")
@@ -810,12 +810,15 @@ with tab1:
 with tab2:
     st.markdown("""
     ### Jarvis Ultra Reconciliation Guide
-    1. **Result sheet**: ITC (IGST/CGST/SGST) Books vs 2B, **ITC Matched**, Not Matched, Match %, aur status-wise summary. Tolerance cell (yellow) yahin se badal sakte ho.
-    2. **Matched Invoices sheet**: Status, Diff, ITC Matched sab **Excel formulas** hain. Koi galat value (GSTIN, invoice no., date, amount) sahi karoge to Status, ITC aur Result sheet auto-correct ho jayegi.
-    3. **GSTIN Mismatch**: Books ka GSTIN 2B se alag hai (invoice no. + amount + date match). **GSTIN Missing**: Books me GSTIN khaali hai; 2B me match mile to uska GSTIN dusre column me dikhega. Dono me ITC matched = 0 jab tak GSTIN theek na karo.
-    4. **Colors**: Value Mismatch yellow, GSTIN Mismatch red, GSTIN Missing purple, Duplicate orange, Correction blue. Color bhi status ke saath auto-badalta hai.
-    5. **Previous Period (optional)**: Sidebar me checkbox ON karke Period Start Date do. Us date se pehle ki 2B invoices jo books se match nahi hui, Extra in 2B sheet me "Previous Period" status leti hain (alag count aur ITC Result sheet me). Excel me Result!C4 ki date hata do to ye OFF ho jata hai, badal do to naye period ke hisab se update.
-    6. **Strict Date Gap**: Invoice no. alag ho to fallback matching tabhi hogi jab date gap sidebar ke 'Max Date Gap' ke andar ho.
+    1. **Result Sheet:** Shows ITC (IGST/CGST/SGST) as per Books vs GSTR-2B, along with **ITC Matched**, Not Matched, Match %, and a status-wise summary. The amount tolerance (yellow cell) can be changed here.
+    2. **Matched Invoices Sheet:** Status, Difference, and ITC Matched are all live **Excel formulas**. If you correct any value (GSTIN, invoice number, date, or amount), the Status, ITC, and Result sheet update automatically.
+    3. **GSTIN Mismatch / GSTIN Missing:**
+        - **GSTIN Mismatch:** The GSTIN in Books differs from GSTR-2B, although invoice number, amount, and date match.
+        - **GSTIN Missing:** The GSTIN is blank in Books. If a match is found in GSTR-2B, its GSTIN is shown in a separate column.
+        - In both cases, ITC Matched remains 0 until the GSTIN is corrected.
+    4. **Colour Codes:** Value Mismatch – yellow, GSTIN Mismatch – red, GSTIN Missing – purple, Duplicate – orange, Correction – blue. Colours update automatically with the status.
+    5. **Previous Period (Optional):** Enable the sidebar checkbox and enter the Period Start Date. GSTR-2B invoices dated before this date that do not match Books are tagged "Previous Period" under Extra in 2B and are counted separately in the Result sheet ITC. In Excel, clearing the date in Result!C4 turns this feature OFF; changing it updates the results for the new period.
+    6. **Strict Date Gap:** Fallback matching (when invoice numbers differ) is applied only if the date gap is within the "Max Date Gap" set in the sidebar.
     """)
 
 with tab3:
