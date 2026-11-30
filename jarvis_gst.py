@@ -197,7 +197,7 @@ def finalize_matched(rows, tol):
 # --------------------------
 # Reconciliation
 # --------------------------
-def reconcile(pr_all, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, max_date_gap_days=2):
+def reconcile(pr_all, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, max_date_gap_days=2, period_start=None):
     tol = amount_tolerance
     gstr = gstr_df.copy()
 
@@ -329,8 +329,16 @@ def reconcile(pr_all, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, max_dat
     used_pr = set(matched_pr) | duplicate_pr_idxs
     missing = pr[~pr.index.isin(used_pr)][cols_out].copy()
     missing.columns = names
-    extra = gstr[~gstr.index.isin(matched_g)][cols_out].copy()
+    extra_raw = gstr[~gstr.index.isin(matched_g)]
+    extra = extra_raw[cols_out].copy()
     extra.columns = names
+    # Previous Period: 2B invoice dated BEFORE the selected period start (optional, toggle in sidebar)
+    if period_start is not None:
+        ps = pd.Timestamp(period_start)
+        is_prev = extra_raw['parsed_date'].apply(lambda d: d is not None and pd.notna(d) and d < ps)
+    else:
+        is_prev = pd.Series(False, index=extra_raw.index)
+    extra['Status'] = np.where(is_prev, 'Previous Period', 'Extra in 2B')
     return matched_df, missing, extra
 
 
@@ -350,11 +358,12 @@ STATUS_COLORS = {
     'Duplicate Invoice': '#FCE4D6', 'Missing in 2B': '#F4B6B6',
     'Invoice Correction Needed': '#DDEBF7', 'Date Mismatch': '#FFF2CC',
 }
+PREV_COLOR = '#FFE699'
 STATUS_LIST = ['Exact Match', 'Date Mismatch', 'Invoice Correction Needed', 'Value Mismatch',
                'GSTIN Mismatch', 'GSTIN Missing', 'Duplicate Invoice', 'Missing in 2B']
 
 
-def to_excel_download(matched, missing, extra, tol=2.0):
+def to_excel_download(matched, missing, extra, tol=2.0, period_start=None):
     output = BytesIO()
     wb = xlsxwriter.Workbook(output, {'in_memory': True})
 
@@ -451,7 +460,7 @@ def to_excel_download(matched, missing, extra, tol=2.0):
     ws_m.set_column(9, 25, 14); ws_m.set_column(26, 26, 40); ws_m.set_column(27, 27, 10)
 
     # ---------- Missing / Extra ----------
-    def write_list(ws, df, red):
+    def write_list(ws, df, red, status=False):
         heads = ['Invoice Date', 'GSTIN', 'Party Name', 'Invoice No', 'Taxable', 'IGST', 'CGST', 'SGST', 'Total Tax']
         for c, h in enumerate(heads):
             ws.write(0, c, h, hdr)
@@ -464,23 +473,31 @@ def to_excel_download(matched, missing, extra, tol=2.0):
             for c, k in ((4, 'Taxable'), (5, 'IGST'), (6, 'CGST'), (7, 'SGST')):
                 ws.write_number(r, c, float(rec[k]), money)
             ws.write_formula(r, 8, f'=F{x}+G{x}+H{x}', money)
+            if status:
+                ws.write_formula(r, 9, f'=IF(AND(ISNUMBER(A{x}),ISNUMBER(Result!$C$4),A{x}<Result!$C$4),"Previous Period","Extra in 2B")', txt)
         last = max(len(rr) + 1, 2)
         ws.write(len(rr) + 1, 0, 'TOTAL (filtered rows)', tot_t)
         for c in range(1, 4):
             ws.write_blank(len(rr) + 1, c, None, tot_t)
+        if status:
+            ws.write_blank(len(rr) + 1, 9, None, tot_t)
+            ws.write(0, 9, 'Status', hdr)
+            ws.conditional_format(f'A2:J{last}', {'type': 'formula', 'criteria': '=$J2="Previous Period"',
+                                                  'format': wb.add_format({'bg_color': PREV_COLOR})})
+            ws.set_column(9, 9, 16)
         for c in range(4, 9):
             L = xlsxwriter.utility.xl_col_to_name(c)
             ws.write_formula(len(rr) + 1, c, f'=SUBTOTAL(109,{L}2:{L}{last})', tot_m)
         if red:
             ws.conditional_format(f'A2:I{last}', {'type': 'formula', 'criteria': '=$D2<>""',
                                                   'format': wb.add_format({'bg_color': '#FFC7CE'})})
-        ws.autofilter(0, 0, max(len(rr), 1), 8)
+        ws.autofilter(0, 0, max(len(rr), 1), 9 if status else 8)
         ws.freeze_panes(1, 0)
         ws.set_column(0, 1, 18); ws.set_column(2, 2, 28); ws.set_column(3, 3, 18); ws.set_column(4, 8, 14)
         return last
 
     last_x = write_list(ws_x, missing, True)
-    last_e = write_list(ws_e, extra, False)
+    last_e = write_list(ws_e, extra, False, status=True)
 
     # ---------- Result ----------
     MS, MI, EX = "'Matched Invoices'", "'Missing in 2B'", "'Extra in 2B'"
@@ -494,13 +511,23 @@ def to_excel_download(matched, missing, extra, tol=2.0):
     ws_r.write_number('C3', float(tol), inp)
     ws_r.write('D3', 'Isse badalne par saari sheets ka Status / ITC auto-update hoga. Galat value sahi karo, sab recalc ho jayega.', note)
 
+    ws_r.write('A4', 'Previous Period check - Period Start Date (khaali = OFF)', txt)
+    ws_r.write_blank('B4', None, txt)
+    inp_d = wb.add_format({'bold': True, 'font_color': '#0000FF', 'bg_color': '#FFFF00', 'border': 1, 'num_format': 'dd-mm-yyyy'})
+    if period_start is not None:
+        ws_r.write_datetime('C4', pd.Timestamp(period_start).to_pydatetime(), inp_d)
+    else:
+        ws_r.write_blank('C4', None, inp_d)
+    ws_r.write('D4', 'Is date se pehle ki 2B invoices (jo books se match nahi hui) "Previous Period" dikhengi. Date hata do to OFF.', note)
+
     ws_r.write('A5', 'ITC Summary', sec)
     for c, h in enumerate(['Particulars', 'IGST', 'CGST', 'SGST', 'Total']):
         ws_r.write(5, c, h, hdr)
     heads = [('B', 'M', 'N', 'F', 'V'), ('C', 'O', 'P', 'G', 'W'), ('D', 'Q', 'R', 'H', 'X')]
     labels = {7: 'ITC as per Books (Purchase Register)', 8: 'ITC as per GSTR-2B',
               9: 'ITC MATCHED (eligible)', 10: 'Books ITC not matched', 11: '2B ITC not matched',
-              12: 'Match % (of Books ITC)', 13: 'Match % (of GSTR-2B ITC)'}
+              12: 'Match % (of Books ITC)', 13: 'Match % (of GSTR-2B ITC)',
+              14: 'of which: Previous Period ITC in 2B (unmatched)'}
     for rowno, lab in labels.items():
         ws_r.write(rowno - 1, 0, lab, tot_t if rowno == 9 else txt)
     for col, bk, tb, ms_col, itc_col in heads:
@@ -511,23 +538,26 @@ def to_excel_download(matched, missing, extra, tol=2.0):
         ws_r.write_formula(f'{col}11', f'={col}8-{col}9', money)
         ws_r.write_formula(f'{col}12', f'=IF({col}7=0,0,{col}9/{col}7)', pct)
         ws_r.write_formula(f'{col}13', f'=IF({col}8=0,0,{col}9/{col}8)', pct)
+        ws_r.write_formula(f'{col}14', f'=SUMIF({re_("J")},"Previous Period",{re_(ms_col)})', money)
     for rowno in (7, 8, 10, 11):
         ws_r.write_formula(f'E{rowno}', f'=SUM(B{rowno}:D{rowno})', money)
     ws_r.write_formula('E9', '=SUM(B9:D9)', tot_m)
     ws_r.write_formula('E12', '=IF(E7=0,0,E9/E7)', pct)
     ws_r.write_formula('E13', '=IF(E8=0,0,E9/E8)', pct)
+    ws_r.write_formula('E14', '=SUM(B14:D14)', money)
 
     ws_r.write('A16', 'Status-wise Summary', sec)
     for c, h in enumerate(['Category', 'Invoices', 'Books Tax', '2B Tax', 'ITC Matched', 'Books ITC Not Matched']):
         ws_r.write(16, c, h, hdr)
-    cats = STATUS_LIST + ['Extra in GSTR-2B']
+    cats = STATUS_LIST + ['Previous Period', 'Extra in GSTR-2B']
     for i, cat in enumerate(cats):
         x = 18 + i
         ws_r.write(x - 1, 0, cat, txt)
-        if cat == 'Extra in GSTR-2B':
-            ws_r.write_formula(f'B{x}', f'=COUNTA({re_("D")})', txt)
+        if cat in ('Extra in GSTR-2B', 'Previous Period'):
+            key = 'Previous Period' if cat == 'Previous Period' else 'Extra in 2B'
+            ws_r.write_formula(f'B{x}', f'=COUNTIF({re_("J")},"{key}")', txt)
             ws_r.write_number(f'C{x}', 0, money)
-            ws_r.write_formula(f'D{x}', f'=SUM({re_("I")})', money)
+            ws_r.write_formula(f'D{x}', f'=SUMIF({re_("J")},"{key}",{re_("I")})', money)
             ws_r.write_number(f'E{x}', 0, money)
             ws_r.write_number(f'F{x}', 0, money)
             continue
@@ -550,7 +580,7 @@ def to_excel_download(matched, missing, extra, tol=2.0):
     for L in 'CDEF':
         ws_r.write_formula(f'{L}{tot}', f'=SUM({L}18:{L}{tot-1})', tot_m)
     ws_r.write(tot, 0, 'Total Invoices (Books side)', txt)
-    ws_r.write_formula(f'B{tot+1}', f'=B{tot}-B{tot-1}', txt)
+    ws_r.write_formula(f'B{tot+1}', f'=B{tot}-B{tot-1}-B{tot-2}', txt)
     ws_r.write(tot + 2, 0, 'Check: Books tax (status table) - Books ITC above (must be 0)', note)
     ws_r.write_formula(f'C{tot+3}', f'=ROUND(C{tot}-E7,2)', money)
     ws_r.set_column(0, 0, 52); ws_r.set_column(1, 5, 18)
@@ -616,6 +646,12 @@ with st.sidebar:
                          help="Higher = stricter invoice number matching")
     max_date_gap = st.number_input("Max Date Gap for Fallback Match (Days)", min_value=0, max_value=30, value=2, step=1,
                                    help="If Invoice Numbers differ, match only if date gap is within these days")
+    st.markdown("### Previous Period (optional)")
+    prev_on = st.checkbox("2B me purani date ki invoices ko 'Previous Period' flag karo", value=False,
+                          help="ON: Period Start se pehle ki 2B invoices jo books se match nahi hui, 'Previous Period' status me jayengi")
+    period_start = None
+    if prev_on:
+        period_start = st.date_input("Period Start Date (e.g. 01-04-2026)", format="DD/MM/YYYY")
     st.markdown("---")
     st.info("🔒 100% Local • Your data never leaves your computer")
 
@@ -712,9 +748,10 @@ with tab1:
                 gstr_norm = gstr_norm[(gstr_norm['gstin'] != '') & (gstr_norm['invoice_no'] != '')]
                 matched, missing, extra = reconcile(
                     pr_norm, gstr_norm, amount_tolerance=amount_tol,
-                    fuzzy_threshold=fuzzy_th, max_date_gap_days=max_date_gap)
+                    fuzzy_threshold=fuzzy_th, max_date_gap_days=max_date_gap,
+                    period_start=period_start)
                 st.session_state.update({'matched': matched, 'missing': missing, 'extra': extra,
-                                         'tol': amount_tol, 'done': True})
+                                         'tol': amount_tol, 'period_start': period_start, 'done': True})
 
         if st.session_state.get('done'):
             matched, missing, extra = st.session_state['matched'], st.session_state['missing'], st.session_state['extra']
@@ -723,7 +760,8 @@ with tab1:
 
             st.markdown("---")
             st.subheader("📊 Reconciliation Summary Dashboard")
-            ms = st.columns(9)
+            n_prev = int((extra['Status'] == 'Previous Period').sum()) if not extra.empty else 0
+            ms = st.columns(10)
             ms[0].metric("✅ Exact", cnt('Exact Match'))
             ms[1].metric("📅 Date", cnt('Date Mismatch'))
             ms[2].metric("🟤 Correction", cnt('Invoice Correction Needed'))
@@ -732,7 +770,8 @@ with tab1:
             ms[5].metric("❓ GSTIN Missing", cnt('GSTIN Missing'))
             ms[6].metric("♊ Duplicate", cnt('Duplicate Invoice'))
             ms[7].metric("🔴 Missing", len(missing))
-            ms[8].metric("🟡 Extra", len(extra))
+            ms[8].metric("🟡 Extra", len(extra) - n_prev)
+            ms[9].metric("🕘 Prev Period", n_prev)
 
             books_itc, gstr_itc, matched_itc = compute_itc(matched, missing, extra)
             st.subheader("💰 ITC Summary")
@@ -744,7 +783,7 @@ with tab1:
 
             st.download_button(
                 label="📥 Download Ultra Excel Report",
-                data=to_excel_download(matched, missing, extra, tol_used),
+                data=to_excel_download(matched, missing, extra, tol_used, st.session_state.get('period_start')),
                 file_name=f"Jarvis_Ultra_Reconciliation_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True)
@@ -775,7 +814,8 @@ with tab2:
     2. **Matched Invoices sheet**: Status, Diff, ITC Matched sab **Excel formulas** hain. Koi galat value (GSTIN, invoice no., date, amount) sahi karoge to Status, ITC aur Result sheet auto-correct ho jayegi.
     3. **GSTIN Mismatch**: Books ka GSTIN 2B se alag hai (invoice no. + amount + date match). **GSTIN Missing**: Books me GSTIN khaali hai; 2B me match mile to uska GSTIN dusre column me dikhega. Dono me ITC matched = 0 jab tak GSTIN theek na karo.
     4. **Colors**: Value Mismatch yellow, GSTIN Mismatch red, GSTIN Missing purple, Duplicate orange, Correction blue. Color bhi status ke saath auto-badalta hai.
-    5. **Strict Date Gap**: Invoice no. alag ho to fallback matching tabhi hogi jab date gap sidebar ke 'Max Date Gap' ke andar ho.
+    5. **Previous Period (optional)**: Sidebar me checkbox ON karke Period Start Date do. Us date se pehle ki 2B invoices jo books se match nahi hui, Extra in 2B sheet me "Previous Period" status leti hain (alag count aur ITC Result sheet me). Excel me Result!C4 ki date hata do to ye OFF ho jata hai, badal do to naye period ke hisab se update.
+    6. **Strict Date Gap**: Invoice no. alag ho to fallback matching tabhi hogi jab date gap sidebar ke 'Max Date Gap' ke andar ho.
     """)
 
 with tab3:
