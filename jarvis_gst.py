@@ -1,16 +1,18 @@
 """
-Jarvis Ultra (Powerful Reconciliation Platform) — v4.0 Final
+Jarvis Ultra (Powerful Reconciliation Platform) — v4.2 Final
 --------------------------------------------------
 Modes:
   1. Purchase Register vs GSTR-2B (invoice-wise, ITC)
   2. Sales Register vs GSTR-1 B2B (Portal)
   3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B)
-     - 3 sheets (CGST/SGST/IGST) OR 1 combined sheet auto-merge
-     - L0 Identity Match (GSTIN + Inv No) -> always matched; status shows Value/Date/GSTIN Mismatch
-     - L1-L5 fallback matches
+     - 3 sheets OR 1 combined sheet auto-merge
+     - Smart matching (L0-L5) internally
+     - Output shows ONLY clear Status (no L0/L1 codes):
+         GSTIN Mismatch / Value Mismatch / Invoice Correction Needed /
+         Date Mismatch / Exact Match
      - Missing in 2B / Missing in Books = only genuinely missing
      - Date Tolerance = 0 => STRICT (1 day diff = Date Mismatch)
-     - Ignore Date checkbox => completely OFF
+     - Ignore Date checkbox => date check fully OFF
 """
 
 import streamlit as st
@@ -137,7 +139,7 @@ def create_match_key(gstin, inv):
 
 
 # --------------------------
-# Credit / Debit Notes (CDNR) from GSTR-2B
+# CDNR
 # --------------------------
 CDNR_COLS = ['Note Date', 'GSTIN', 'Party Name', 'Note No', 'Note Type', 'Taxable', 'IGST', 'CGST', 'SGST', 'Total Tax']
 
@@ -423,7 +425,7 @@ def compute_itc(matched, missing, extra):
 
 
 # ============================================================
-# INPUT RECONCILIATION — SMART MATCH (L0 Identity + L1-L5)
+# INPUT RECONCILIATION — CLEAR STATUS ONLY (no L0/L1 in output)
 # ============================================================
 
 def normalize_books_tax(df, mapping):
@@ -447,12 +449,8 @@ def normalize_books_tax(df, mapping):
 def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
                    date_tol=3, ignore_date=False):
     """
-    Smart Match: Books (tax-wise) vs GSTR-2B.
-    - Ignore Date checkbox => eff_date_tol = None (fully OFF).
-    - Date Tolerance = 0 (with ignore_date=False) => STRICT (1 day diff = Date Mismatch).
-    - L0 Identity Match (GSTIN + Invoice No exact) ALWAYS matches; status shows Value/Date/GSTIN mismatch.
-    - L1-L5 fallback matches.
-    - Missing in 2B / Missing in Books => only genuinely unmatched rows.
+    Smart match (L0-L5 internally). Output has ONLY clear Status (no L codes).
+    Priority: Value Mismatch > GSTIN Mismatch > Invoice Correction Needed > Date Mismatch > Exact Match.
     """
     tol = amount_tolerance
     eff_date_tol = None if ignore_date else int(date_tol)
@@ -482,10 +480,9 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
 
     matched_books = set()
     matched_2b = set()
-    pairs = []  # (b_idx, g_idx, level, score, warn, is_identity)
+    pairs = []
 
-    # ---------- L0: IDENTITY MATCH (GSTIN + Invoice No exact) ----------
-    # Strongest signal. Always match; status will show Value/Date mismatch.
+    # L0: GSTIN + Invoice No exact
     b_gstin_inv = {}
     for b_idx, b in books.iterrows():
         if b['gstin'] and b['invoice_no_clean']:
@@ -510,11 +507,11 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
                     warn = f"Date diff {dd} days (ignored)"
                 elif dd > eff_date_tol:
                     warn = f"Date diff {dd} days (> tolerance {eff_date_tol})"
-            pairs.append((b_idx, g_idx, 'L0', 100, warn, True))
+            pairs.append((b_idx, g_idx, 'L0', 100, warn))
             matched_books.add(b_idx)
             matched_2b.add(g_idx)
 
-    # ---------- L1/L2: GSTIN + exact amounts + date within tolerance ----------
+    # L1/L2: GSTIN + exact amounts + date tolerance
     for b_idx, b in books.iterrows():
         if b_idx in matched_books or not b['gstin']:
             continue
@@ -523,18 +520,17 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
             if amounts_equal(b, g) and date_ok(b['parsed_date'], g['parsed_date']):
                 dd = date_diff_days(b['parsed_date'], g['parsed_date'])
                 exact_date = (dd == 0) if dd is not None else True
-                level = 'L1' if exact_date else 'L2'
                 warn = ''
                 if dd is not None and dd > 0 and eff_date_tol is None:
                     warn = f"Date diff {dd} days (ignored)"
                 elif dd is not None and dd > 0 and not exact_date:
                     warn = f"Date diff {dd} days (within tolerance)"
-                pairs.append((b_idx, g_idx, level, 100 if exact_date else 95, warn, False))
+                pairs.append((b_idx, g_idx, 'L1' if exact_date else 'L2', 100 if exact_date else 95, warn))
                 matched_books.add(b_idx)
                 matched_2b.add(g_idx)
                 break
 
-    # ---------- L3: Party fuzzy + exact amounts + date tolerance ----------
+    # L3: Party fuzzy + exact amounts + date tolerance
     for b_idx, b in books.iterrows():
         if b_idx in matched_books or not b['party_name']:
             continue
@@ -553,11 +549,11 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
             warn = ''
             if dd is not None and dd > 0 and eff_date_tol is None:
                 warn = f"Date diff {dd} days (ignored)"
-            pairs.append((b_idx, g_idx, 'L3', score, warn, False))
+            pairs.append((b_idx, g_idx, 'L3', score, warn))
             matched_books.add(b_idx)
             matched_2b.add(g_idx)
 
-    # ---------- L4: Exact amounts + date tolerance (no GSTIN/party) ----------
+    # L4: Exact amounts + date tolerance (no GSTIN/party)
     for b_idx, b in books.iterrows():
         if b_idx in matched_books:
             continue
@@ -568,12 +564,12 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
                 warn = 'Matched on amount+date only'
                 if dd is not None and dd > 0 and eff_date_tol is None:
                     warn = (warn + '; ' if warn else '') + f"Date diff {dd} days (ignored)"
-                pairs.append((b_idx, g_idx, 'L4', 70, warn, False))
+                pairs.append((b_idx, g_idx, 'L4', 70, warn))
                 matched_books.add(b_idx)
                 matched_2b.add(g_idx)
                 break
 
-    # ---------- L5: Total tax match + date tolerance ----------
+    # L5: Total tax match + date tolerance
     for b_idx, b in books.iterrows():
         if b_idx in matched_books:
             continue
@@ -584,38 +580,43 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
                 warn = 'Matched on total tax (CGST+SGST+IGST)'
                 if dd is not None and dd > 0 and eff_date_tol is None:
                     warn += f"; Date diff {dd} days (ignored)"
-                pairs.append((b_idx, g_idx, 'L5', 90, warn, False))
+                pairs.append((b_idx, g_idx, 'L5', 90, warn))
                 matched_books.add(b_idx)
                 matched_2b.add(g_idx)
                 break
 
-    # ---------- Build matched rows ----------
+    # ---------- Build matched rows — CLEAR STATUS ONLY ----------
     matched_rows = []
-    for b_idx, g_idx, level, score, warn, is_identity in pairs:
+    for b_idx, g_idx, level, score, warn in pairs:
         b = books.loc[b_idx]
         g = gstr.loc[g_idx]
         dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-        amt_diff = abs(b['cgst'] - g['cgst']) > tol or abs(b['sgst'] - g['sgst']) > tol or abs(b['igst'] - g['igst']) > tol
+        amt_diff = (abs(b['cgst'] - g['cgst']) > tol or
+                    abs(b['sgst'] - g['sgst']) > tol or
+                    abs(b['igst'] - g['igst']) > tol)
         date_bad = (eff_date_tol is not None) and (dd is not None) and (dd > eff_date_tol)
         gstin_bad = bool(b['gstin'] and g['gstin'] and b['gstin'] != g['gstin'])
+        inv_bad = (bool(b['invoice_no_clean']) and bool(g['invoice_no']) and
+                   b['invoice_no_clean'] != g['invoice_no'])
 
+        # Priority: Value > GSTIN > Invoice Correction > Date > Exact
         if amt_diff:
             status = 'Value Mismatch'
         elif gstin_bad:
             status = 'GSTIN Mismatch'
+        elif inv_bad and level != 'L0':
+            status = 'Invoice Correction Needed'
         elif date_bad:
             status = 'Date Mismatch'
         else:
             status = 'Exact Match'
 
-        if b['invoice_no_raw'] and g['invoice_no_raw'] and \
-                clean_invoice(b['invoice_no_raw']) != clean_invoice(g['invoice_no_raw']):
+        if inv_bad:
             inv_warn = f"Inv No mismatch (Books: {b['invoice_no_raw']} vs 2B: {g['invoice_no_raw']})"
             warn = (warn + '; ' if warn else '') + inv_warn
 
         matched_rows.append({
             'Status': status,
-            'Match Level': level,
             'GSTIN': g['gstin'] or b['gstin'],
             'Party Name': g['party_name'] or b['party_name'],
             'Invoice No (2B)': g['invoice_no_raw'],
@@ -638,11 +639,12 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
 
     matched_df = pd.DataFrame(matched_rows)
     if not matched_df.empty:
-        order = {'Exact Match': 0, 'Value Mismatch': 1, 'Date Mismatch': 2, 'GSTIN Mismatch': 3}
+        order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2,
+                 'Invoice Correction Needed': 3, 'Date Mismatch': 4}
         matched_df['_o'] = matched_df['Status'].map(order).fillna(9)
-        matched_df = matched_df.sort_values(['_o', 'Match Level']).drop(columns='_o').reset_index(drop=True)
+        matched_df = matched_df.sort_values(['_o']).drop(columns='_o').reset_index(drop=True)
 
-    # ---------- Missing in 2B (in Books, not matched) ----------
+    # Missing in 2B
     missing_in_2b = books[~books.index.isin(matched_books)].copy()
     missing_in_2b_out = pd.DataFrame({
         'Invoice Date': missing_in_2b['invoice_date'],
@@ -656,7 +658,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
         'Total Tax': missing_in_2b['_total_tax'],
     }).reset_index(drop=True)
 
-    # ---------- Missing in Books (in 2B, not matched) ----------
+    # Missing in Books
     missing_in_books = gstr[~gstr.index.isin(matched_2b)].copy()
     missing_in_books_out = pd.DataFrame({
         'Invoice Date': missing_in_books['invoice_date'],
@@ -679,16 +681,16 @@ def books_2b_counts(matched, missing_in_2b, missing_in_books):
     return {
         'matched': len(matched),
         'exact': g('Exact Match'),
-        'date': g('Date Mismatch'),
         'value': g('Value Mismatch'),
         'gstin': g('GSTIN Mismatch'),
+        'inv_corr': g('Invoice Correction Needed'),
+        'date': g('Date Mismatch'),
         'missing_in_2b': len(missing_in_2b),
         'missing_in_books': len(missing_in_books),
     }
 
 
 def load_books_3sheets(file):
-    """If 3 sheets (CGST/SGST/IGST) exist, auto-merge. Else load first sheet."""
     file.seek(0)
     xl = pd.ExcelFile(file)
     sheets = xl.sheet_names
@@ -744,7 +746,7 @@ def load_books_3sheets(file):
 
 
 # --------------------------
-# Excel report — Purchase mode (unchanged)
+# Excel report — Purchase mode
 # --------------------------
 STATUS_COLORS = {
     'Value Mismatch': '#FFEB9C', 'GSTIN Mismatch': '#FFC7CE', 'GSTIN Missing': '#E4DFEC',
@@ -1077,7 +1079,8 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         else:
             ws.write_blank(r, c, None, txt)
 
-    cols = ['Status', 'Match Level', 'GSTIN', 'Party Name',
+    # NO Match Level column in output — only clear Status
+    cols = ['Status', 'GSTIN', 'Party Name',
             'Invoice No (2B)', 'Invoice No (Books)',
             'Invoice Date (2B)', 'Invoice Date (Books)',
             'Taxable (2B)', 'IGST (2B)', 'CGST (2B)', 'SGST (2B)',
@@ -1090,19 +1093,18 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
     for i, rec in enumerate(recs):
         r = i + 1
         ws_m.write_string(r, 0, str(rec.get('Status', '')), txt)
-        ws_m.write_string(r, 1, str(rec.get('Match Level', '')), txt)
-        ws_m.write_string(r, 2, str(rec.get('GSTIN', '')), txt)
-        ws_m.write_string(r, 3, str(rec.get('Party Name', '')), txt)
-        ws_m.write_string(r, 4, str(rec.get('Invoice No (2B)', '')), txt)
-        ws_m.write_string(r, 5, str(rec.get('Invoice No (Books)', '')), txt)
-        put_date(ws_m, r, 6, rec.get('Invoice Date (2B)', ''))
-        put_date(ws_m, r, 7, rec.get('Invoice Date (Books)', ''))
-        for c, k in ((8, 'Taxable (2B)'), (9, 'IGST (2B)'), (10, 'CGST (2B)'), (11, 'SGST (2B)'),
-                     (12, 'IGST (Books)'), (13, 'CGST (Books)'), (14, 'SGST (Books)'),
-                     (15, 'Total Tax (2B)'), (16, 'Total Tax (Books)'), (17, 'Tax Diff')):
+        ws_m.write_string(r, 1, str(rec.get('GSTIN', '')), txt)
+        ws_m.write_string(r, 2, str(rec.get('Party Name', '')), txt)
+        ws_m.write_string(r, 3, str(rec.get('Invoice No (2B)', '')), txt)
+        ws_m.write_string(r, 4, str(rec.get('Invoice No (Books)', '')), txt)
+        put_date(ws_m, r, 5, rec.get('Invoice Date (2B)', ''))
+        put_date(ws_m, r, 6, rec.get('Invoice Date (Books)', ''))
+        for c, k in ((7, 'Taxable (2B)'), (8, 'IGST (2B)'), (9, 'CGST (2B)'), (10, 'SGST (2B)'),
+                     (11, 'IGST (Books)'), (12, 'CGST (Books)'), (13, 'SGST (Books)'),
+                     (14, 'Total Tax (2B)'), (15, 'Total Tax (Books)'), (16, 'Tax Diff')):
             ws_m.write_number(r, c, float(rec.get(k, 0) or 0), money)
-        ws_m.write_number(r, 18, float(rec.get('Fuzzy Score', 0) or 0), txt)
-        ws_m.write_string(r, 19, str(rec.get('Warning', '')), txt)
+        ws_m.write_number(r, 17, float(rec.get('Fuzzy Score', 0) or 0), txt)
+        ws_m.write_string(r, 18, str(rec.get('Warning', '')), txt)
     last_m = max(len(recs) + 1, 2)
     for c, h in enumerate(cols):
         if h in ('Taxable (2B)', 'IGST (2B)', 'CGST (2B)', 'SGST (2B)', 'IGST (Books)',
@@ -1111,15 +1113,18 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         elif h == 'Party Name':
             ws_m.set_column(c, c, 28)
         elif h == 'Warning':
-            ws_m.set_column(c, c, 50)
+            ws_m.set_column(c, c, 55)
         else:
             ws_m.set_column(c, c, 16)
     ws_m.freeze_panes(1, 0)
     ws_m.autofilter(0, 0, max(len(recs), 1), len(cols) - 1)
 
     status_colors = {
-        'Exact Match': '#C6EFCE', 'Date Mismatch': '#FFF2CC',
-        'Value Mismatch': '#FFEB9C', 'GSTIN Mismatch': '#FFC7CE',
+        'Exact Match': '#C6EFCE',
+        'Value Mismatch': '#FFEB9C',
+        'GSTIN Mismatch': '#FFC7CE',
+        'Invoice Correction Needed': '#DDEBF7',
+        'Date Mismatch': '#FFF2CC',
     }
     for st, colr in status_colors.items():
         ws_m.conditional_format(f'A2:A{last_m}', {'type': 'formula', 'criteria': f'=$A2="{st}"',
@@ -1167,9 +1172,10 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         ('COUNTS', None),
         ('Matched invoices', len(matched)),
         ('    Exact Match', int((matched['Status'] == 'Exact Match').sum()) if not matched.empty else 0),
-        ('    Date Mismatch', int((matched['Status'] == 'Date Mismatch').sum()) if not matched.empty else 0),
         ('    Value Mismatch', int((matched['Status'] == 'Value Mismatch').sum()) if not matched.empty else 0),
         ('    GSTIN Mismatch', int((matched['Status'] == 'GSTIN Mismatch').sum()) if not matched.empty else 0),
+        ('    Invoice Correction Needed', int((matched['Status'] == 'Invoice Correction Needed').sum()) if not matched.empty else 0),
+        ('    Date Mismatch', int((matched['Status'] == 'Date Mismatch').sum()) if not matched.empty else 0),
         ('Missing in 2B (In Books, not in GSTR-2B)', len(missing_in_2b)),
         ('Missing in Books (In GSTR-2B, not in Books)', len(missing_in_books)),
         ('', None),
@@ -1193,7 +1199,7 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         else:
             ws_s.write(r, 0, lab, txt)
             ws_s.write(r, 1, val, txt)
-    ws_s.set_column(0, 0, 45); ws_s.set_column(1, 1, 18)
+    ws_s.set_column(0, 0, 48); ws_s.set_column(1, 1, 18)
 
     wb.close()
     out.seek(0)
@@ -1592,8 +1598,7 @@ K_BOOKS = {
 def render_input_reconciliation():
     st.subheader("🔍 Input Reconciliation (CGST / SGST / IGST) vs GSTR-2B")
     st.caption("Books file: 3 separate sheets (CGST / SGST / IGST) OR 1 combined sheet. Auto-merged. "
-               "L0 Identity Match (GSTIN + Inv No) always matches; status shows Value/Date/GSTIN mismatch. "
-               "Missing in 2B / Missing in Books = only genuinely missing rows.")
+               "Invoice No is NEVER a match criterion. Clear Status shown: Exact / Value / GSTIN / Invoice Correction / Date.")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -1711,10 +1716,11 @@ def render_input_reconciliation():
         a[1].metric("Exact", c['exact'])
         a[2].metric("🔴 Missing in 2B", c['missing_in_2b'])
         a[3].metric("🟡 Missing in Books", c['missing_in_books'])
-        b = st.columns(3)
-        b[0].metric("Date Mismatch", c['date'])
-        b[1].metric("Value Mismatch", c['value'])
-        b[2].metric("GSTIN Mismatch", c['gstin'])
+        b = st.columns(4)
+        b[0].metric("Value Mismatch", c['value'])
+        b[1].metric("GSTIN Mismatch", c['gstin'])
+        b[2].metric("Invoice Correction", c['inv_corr'])
+        b[3].metric("Date Mismatch", c['date'])
 
         st.download_button(
             label="📥 Download Input Reconciliation Excel",
@@ -1740,26 +1746,23 @@ def render_input_reconciliation():
             if res['missing_in_books'].empty:
                 st.success("All 2B invoices are in your Books.")
             else:
-                st.info("These invoices are in GSTR-2B but MISSING in your Books (journal entry pending / not booked).")
+                st.info("These invoices are in GSTR-2B but MISSING in your Books.")
                 st.dataframe(res['missing_in_books'], use_container_width=True, height=400)
 
     with st.expander("📖 Guide - Input Reconciliation"):
         st.markdown("""
-        **Purpose:** Match GSTR-2B invoice-wise data against Books tax-wise data (CGST / SGST / IGST).
+        **Books file:** 3 sheets (CGST, SGST, IGST) auto-merged OR 1 combined sheet.
 
-        **Books file:** 3 separate sheets (CGST, SGST, IGST) auto-merged OR 1 combined sheet with CGST/SGST/IGST columns.
+        **Clear Status (filterable in Excel/UI):**
+        - **Value Mismatch** — CGST/SGST/IGST diff > Amount Tolerance
+        - **GSTIN Mismatch** — GSTIN differs between Books and 2B
+        - **Invoice Correction Needed** — Amounts match, but Invoice No differs
+        - **Date Mismatch** — Date diff > Date Tolerance
+        - **Exact Match** — All values match
+        - **Missing in 2B** — In Books, not in GSTR-2B
+        - **Missing in Books** — In GSTR-2B, not in Books
 
-        **Matching levels:**
-        - **L0 (Identity Match):** GSTIN + Invoice No exact → ALWAYS matches. Status shows Exact / Value / Date / GSTIN mismatch.
-        - **L1:** GSTIN + exact tax amounts + exact date
-        - **L2:** GSTIN + exact tax amounts + date within tolerance
-        - **L3:** Party fuzzy + exact tax amounts + date tolerance
-        - **L4:** Exact tax amounts + date tolerance (no GSTIN/party)
-        - **L5:** 3-way combine (CGST+SGST+IGST = 2B total tax)
-
-        **Date Tolerance = 0 → STRICT:** 1 day diff = Date Mismatch. To turn OFF date check, tick "Ignore Date completely" in sidebar.
-
-        **Missing in 2B / Missing in Books:** Only genuinely unmatched rows (no L0-L5 match).
+        **Date Tolerance = 0 → STRICT:** 1 day diff = Date Mismatch. To turn OFF date check, tick **Ignore Date completely**.
         """)
 
 
@@ -1991,23 +1994,24 @@ with tab2:
 
     **Mode 3 — Input Reconciliation (Books vs GSTR-2B)**
     - Books file: 3 separate sheets (CGST / SGST / IGST) auto-merged OR 1 combined sheet
-    - **L0 (Identity Match):** GSTIN + Invoice No exact → ALWAYS matches. Status shows Value / Date / GSTIN mismatch.
-    - **L1–L5:** Fallback matches (GSTIN/Party/Amount/Date/Total tax).
-    - **Missing in 2B** = Books me hai, 2B me nahi (only genuinely unmatched)
-    - **Missing in Books** = 2B me hai, Books me nahi (only genuinely unmatched)
-    - **Date Tolerance = 0 → STRICT:** 1 day diff = Date Mismatch.
-    - **Ignore Date checkbox:** Date check fully OFF (both dates still shown).
+    - Smart matching internally; output shows **clear Status only** (no L codes):
+        - **Value Mismatch** — Amount diff > tolerance
+        - **GSTIN Mismatch** — GSTIN differs
+        - **Invoice Correction Needed** — Amounts match, Invoice No differs
+        - **Date Mismatch** — Date diff > tolerance
+        - **Exact Match** — All match
+    - **Missing in 2B** = Books me hai, 2B me nahi
+    - **Missing in Books** = 2B me hai, Books me nahi
+    - **Date Tolerance = 0 → STRICT:** 1 day diff = Date Mismatch
+    - **Ignore Date checkbox:** Date check fully OFF
 
-    **Tolerance Controls (Sidebar):**
-    - Amount Tolerance: ₹ diff allowed (default ₹2)
-    - Date Tolerance: days diff allowed (0 = Strict / 1 day = Date Mismatch)
-    - Ignore Date checkbox: overrides Date Tolerance, fully OFF
+    **Filter in Excel:** Status column pe AutoFilter lagao → Value / GSTIN / Invoice Correction / Date / Exact — turant pakad me aayenge.
     """)
 
 with tab3:
     st.markdown("### About Jarvis Ultra")
     st.markdown("""
-    - **Version:** 4.0 Final
+    - **Version:** 4.2 Final
     - **Modes:** Purchase vs 2B | Sales vs GSTR-1 | Input Reconciliation (Books vs 2B)
     - **Privacy:** 100% local — data never leaves your computer
     - **Built with:** Streamlit, pandas, rapidfuzz, xlsxwriter
