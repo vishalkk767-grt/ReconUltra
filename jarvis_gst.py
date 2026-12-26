@@ -1,15 +1,19 @@
 """
-Jarvis Ultra (Powerful Reconciliation Platform) — v4.2 Final
+Jarvis Ultra (Powerful Reconciliation Platform) — v4.3 Final
 --------------------------------------------------
 Modes:
   1. Purchase Register vs GSTR-2B (invoice-wise, ITC)
   2. Sales Register vs GSTR-1 B2B (Portal)
   3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B)
-     - 3 sheets OR 1 combined sheet auto-merge
-     - Smart matching (L0-L5) internally
-     - Output shows ONLY clear Status (no L0/L1 codes):
-         GSTIN Mismatch / Value Mismatch / Invoice Correction Needed /
-         Date Mismatch / Exact Match
+     - 1 combined sheet OR 2 sheets (CGST+SGST wali + IGST wali) auto-detect
+     - 2-sheet case: CGST+SGST sheet -> 2B CGST+SGST (IGST skip)
+                     IGST sheet -> 2B IGST (CGST+SGST skip)
+     - GSTIN-first priority:
+         GSTIN + Invoice No -> GSTIN + amounts -> GSTIN mismatch + invoice+amount
+         -> GSTIN mismatch + amount+date
+     - Status column: ONLY clean label (GSTIN Mismatch / Value Mismatch /
+         Invoice Correction Needed / Date Mismatch / Exact Match)
+     - Match basis only in Warning column
      - Missing in 2B / Missing in Books = only genuinely missing
      - Date Tolerance = 0 => STRICT (1 day diff = Date Mismatch)
      - Ignore Date checkbox => date check fully OFF
@@ -191,7 +195,7 @@ def cdnr_totals(cdnr):
 
 
 # --------------------------
-# Status logic (Purchase mode)
+# Status logic (Purchase mode — untouched)
 # --------------------------
 ITC_BLOCKED = ('Duplicate Invoice', 'GSTIN Missing', 'GSTIN Mismatch', 'Missing in 2B')
 
@@ -259,7 +263,7 @@ def finalize_matched(rows, tol, date_tol=3):
 
 
 # --------------------------
-# Reconciliation (Purchase & Sales invoice-wise)
+# Reconciliation (Purchase & Sales invoice-wise — untouched)
 # --------------------------
 def reconcile(pr_all, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, max_date_gap_days=2,
               period_start=None, date_tol=3):
@@ -425,7 +429,7 @@ def compute_itc(matched, missing, extra):
 
 
 # ============================================================
-# INPUT RECONCILIATION — CLEAR STATUS ONLY (no L0/L1 in output)
+# INPUT RECONCILIATION — 3RD OPTION ONLY (CHANGED)
 # ============================================================
 
 def normalize_books_tax(df, mapping):
@@ -447,10 +451,21 @@ def normalize_books_tax(df, mapping):
 
 
 def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
-                   date_tol=3, ignore_date=False):
+                   date_tol=3, ignore_date=False,
+                   active_heads=('cgst', 'sgst', 'igst')):
     """
-    Smart match (L0-L5 internally). Output has ONLY clear Status (no L codes).
-    Priority: Value Mismatch > GSTIN Mismatch > Invoice Correction Needed > Date Mismatch > Exact Match.
+    INPUT RECONCILIATION ONLY (3rd option).
+    active_heads: kaunse tax heads match me consider karne hain.
+      - Combined sheet: ('cgst','sgst','igst')  [default]
+      - CGST+SGST sheet: ('cgst','sgst')  -> IGST skip
+      - IGST sheet: ('igst',)             -> CGST/SGST skip
+
+    GSTIN-first priority:
+      STEP1: GSTIN + Invoice No exact
+      STEP2: GSTIN same + amounts + date (inv no diff) -> Invoice Correction Needed
+      STEP3: GSTIN mismatch + invoice + amount -> GSTIN Mismatch
+      STEP4: GSTIN mismatch + amount + date -> GSTIN Mismatch
+    Status column: ONLY clean label. Match basis only in Warning column.
     """
     tol = amount_tolerance
     eff_date_tol = None if ignore_date else int(date_tol)
@@ -474,44 +489,31 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
         return dd <= eff_date_tol
 
     def amounts_equal(b, g):
-        return (abs(b['cgst'] - g['cgst']) <= tol and
-                abs(b['sgst'] - g['sgst']) <= tol and
-                abs(b['igst'] - g['igst']) <= tol)
+        for h in active_heads:
+            if abs(b[h] - g[h]) > tol:
+                return False
+        return True
 
-    matched_books = set()
-    matched_2b = set()
-    pairs = []
+    matched_books, matched_2b, pairs = set(), set(), []
 
-    # L0: GSTIN + Invoice No exact
-    b_gstin_inv = {}
+    # ---------- STEP 1: GSTIN + Invoice No exact ----------
+    b_key = {}
     for b_idx, b in books.iterrows():
         if b['gstin'] and b['invoice_no_clean']:
-            key = f"{b['gstin']}|{b['invoice_no_clean']}"
-            b_gstin_inv.setdefault(key, []).append(b_idx)
-    g_gstin_inv = {}
+            b_key.setdefault(f"{b['gstin']}|{b['invoice_no_clean']}", []).append(b_idx)
+    g_key = {}
     for g_idx, g in gstr.iterrows():
         if g['gstin'] and g['invoice_no']:
-            key = f"{g['gstin']}|{g['invoice_no']}"
-            g_gstin_inv.setdefault(key, []).append(g_idx)
+            g_key.setdefault(f"{g['gstin']}|{g['invoice_no']}", []).append(g_idx)
 
-    for key in set(b_gstin_inv.keys()) & set(g_gstin_inv.keys()):
-        b_list = [i for i in b_gstin_inv[key] if i not in matched_books]
-        g_list = [i for i in g_gstin_inv[key] if i not in matched_2b]
-        for b_idx, g_idx in zip(b_list, g_list):
-            b = books.loc[b_idx]
-            g = gstr.loc[g_idx]
-            dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-            warn = ''
-            if dd is not None and dd > 0:
-                if eff_date_tol is None:
-                    warn = f"Date diff {dd} days (ignored)"
-                elif dd > eff_date_tol:
-                    warn = f"Date diff {dd} days (> tolerance {eff_date_tol})"
-            pairs.append((b_idx, g_idx, 'L0', 100, warn))
-            matched_books.add(b_idx)
-            matched_2b.add(g_idx)
+    for key in set(b_key) & set(g_key):
+        bl = [i for i in b_key[key] if i not in matched_books]
+        gl = [i for i in g_key[key] if i not in matched_2b]
+        for b_idx, g_idx in zip(bl, gl):
+            pairs.append((b_idx, g_idx, 'STEP1', 100, ''))
+            matched_books.add(b_idx); matched_2b.add(g_idx)
 
-    # L1/L2: GSTIN + exact amounts + date tolerance
+    # ---------- STEP 2: GSTIN same + amounts + date (inv no diff) ----------
     for b_idx, b in books.iterrows():
         if b_idx in matched_books or not b['gstin']:
             continue
@@ -519,101 +521,68 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
         for g_idx, g in cands.iterrows():
             if amounts_equal(b, g) and date_ok(b['parsed_date'], g['parsed_date']):
                 dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-                exact_date = (dd == 0) if dd is not None else True
                 warn = ''
-                if dd is not None and dd > 0 and eff_date_tol is None:
-                    warn = f"Date diff {dd} days (ignored)"
-                elif dd is not None and dd > 0 and not exact_date:
+                if dd and dd > 0:
                     warn = f"Date diff {dd} days (within tolerance)"
-                pairs.append((b_idx, g_idx, 'L1' if exact_date else 'L2', 100 if exact_date else 95, warn))
-                matched_books.add(b_idx)
-                matched_2b.add(g_idx)
+                pairs.append((b_idx, g_idx, 'STEP2', 95, warn))
+                matched_books.add(b_idx); matched_2b.add(g_idx)
                 break
 
-    # L3: Party fuzzy + exact amounts + date tolerance
+    # ---------- STEP 3: GSTIN mismatch + invoice + amount ----------
     for b_idx, b in books.iterrows():
-        if b_idx in matched_books or not b['party_name']:
+        if b_idx in matched_books or not b['gstin']:
             continue
-        cands = gstr[~gstr.index.isin(matched_2b)]
-        best = None
+        cands = gstr[(~gstr.index.isin(matched_2b)) & (gstr['gstin'] != b['gstin'])]
         for g_idx, g in cands.iterrows():
-            if not g['party_name']:
-                continue
-            score = fuzz.ratio(str(b['party_name']).upper(), str(g['party_name']).upper())
-            if score >= fuzzy_threshold and amounts_equal(b, g) and date_ok(b['parsed_date'], g['parsed_date']):
-                if best is None or score > best[2]:
-                    best = (g_idx, None, score)
-        if best is not None:
-            g_idx, _, score = best
-            dd = date_diff_days(b['parsed_date'], gstr.loc[g_idx, 'parsed_date'])
-            warn = ''
-            if dd is not None and dd > 0 and eff_date_tol is None:
-                warn = f"Date diff {dd} days (ignored)"
-            pairs.append((b_idx, g_idx, 'L3', score, warn))
-            matched_books.add(b_idx)
-            matched_2b.add(g_idx)
+            inv_eq = (b['invoice_no_clean'] and g['invoice_no'] and
+                      b['invoice_no_clean'] == g['invoice_no'])
+            if inv_eq and amounts_equal(b, g):
+                pairs.append((b_idx, g_idx, 'STEP3', 90,
+                              f"Matched on invoice+amount; GSTIN differs (2B: {g['gstin']} vs Books: {b['gstin']})"))
+                matched_books.add(b_idx); matched_2b.add(g_idx)
+                break
 
-    # L4: Exact amounts + date tolerance (no GSTIN/party)
+    # ---------- STEP 4: GSTIN mismatch + amount + date ----------
     for b_idx, b in books.iterrows():
-        if b_idx in matched_books:
+        if b_idx in matched_books or not b['gstin']:
             continue
-        cands = gstr[~gstr.index.isin(matched_2b)]
+        cands = gstr[(~gstr.index.isin(matched_2b)) & (gstr['gstin'] != b['gstin'])]
         for g_idx, g in cands.iterrows():
             if amounts_equal(b, g) and date_ok(b['parsed_date'], g['parsed_date']):
                 dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-                warn = 'Matched on amount+date only'
-                if dd is not None and dd > 0 and eff_date_tol is None:
-                    warn = (warn + '; ' if warn else '') + f"Date diff {dd} days (ignored)"
-                pairs.append((b_idx, g_idx, 'L4', 70, warn))
-                matched_books.add(b_idx)
-                matched_2b.add(g_idx)
+                warn = f"Matched on amount+date only; Inv No mismatch (Books: {b['invoice_no_raw']} vs 2B: {g['invoice_no_raw']})"
+                if dd and dd > 0:
+                    warn += f"; Date diff {dd} days"
+                pairs.append((b_idx, g_idx, 'STEP4', 70, warn))
+                matched_books.add(b_idx); matched_2b.add(g_idx)
                 break
 
-    # L5: Total tax match + date tolerance
-    for b_idx, b in books.iterrows():
-        if b_idx in matched_books:
-            continue
-        cands = gstr[~gstr.index.isin(matched_2b)]
-        for g_idx, g in cands.iterrows():
-            if abs(b['_total_tax'] - g['_total_tax']) <= tol and date_ok(b['parsed_date'], g['parsed_date']):
-                dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-                warn = 'Matched on total tax (CGST+SGST+IGST)'
-                if dd is not None and dd > 0 and eff_date_tol is None:
-                    warn += f"; Date diff {dd} days (ignored)"
-                pairs.append((b_idx, g_idx, 'L5', 90, warn))
-                matched_books.add(b_idx)
-                matched_2b.add(g_idx)
-                break
-
-    # ---------- Build matched rows — CLEAR STATUS ONLY ----------
+    # ---------- Build matched rows — CLEAN STATUS ONLY ----------
     matched_rows = []
-    for b_idx, g_idx, level, score, warn in pairs:
-        b = books.loc[b_idx]
-        g = gstr.loc[g_idx]
+    for b_idx, g_idx, step, score, warn in pairs:
+        b = books.loc[b_idx]; g = gstr.loc[g_idx]
         dd = date_diff_days(b['parsed_date'], g['parsed_date'])
-        amt_diff = (abs(b['cgst'] - g['cgst']) > tol or
-                    abs(b['sgst'] - g['sgst']) > tol or
-                    abs(b['igst'] - g['igst']) > tol)
+        amt_diff = any(abs(b[h] - g[h]) > tol for h in active_heads)
         date_bad = (eff_date_tol is not None) and (dd is not None) and (dd > eff_date_tol)
         gstin_bad = bool(b['gstin'] and g['gstin'] and b['gstin'] != g['gstin'])
         inv_bad = (bool(b['invoice_no_clean']) and bool(g['invoice_no']) and
                    b['invoice_no_clean'] != g['invoice_no'])
 
-        # Priority: Value > GSTIN > Invoice Correction > Date > Exact
+        # Status priority: Value > GSTIN > Invoice Correction > Date > Exact
         if amt_diff:
             status = 'Value Mismatch'
         elif gstin_bad:
             status = 'GSTIN Mismatch'
-        elif inv_bad and level != 'L0':
+        elif inv_bad and step != 'STEP1':
             status = 'Invoice Correction Needed'
         elif date_bad:
             status = 'Date Mismatch'
         else:
             status = 'Exact Match'
 
-        if inv_bad:
-            inv_warn = f"Inv No mismatch (Books: {b['invoice_no_raw']} vs 2B: {g['invoice_no_raw']})"
-            warn = (warn + '; ' if warn else '') + inv_warn
+        if inv_bad and step not in ('STEP3', 'STEP4'):
+            warn = (warn + '; ' if warn else '') + \
+                   f"Inv No mismatch (Books: {b['invoice_no_raw']} vs 2B: {g['invoice_no_raw']})"
 
         matched_rows.append({
             'Status': status,
@@ -624,12 +593,8 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
             'Invoice Date (2B)': g['invoice_date'],
             'Invoice Date (Books)': b['invoice_date'],
             'Taxable (2B)': g['taxable'],
-            'IGST (2B)': g['igst'],
-            'CGST (2B)': g['cgst'],
-            'SGST (2B)': g['sgst'],
-            'IGST (Books)': b['igst'],
-            'CGST (Books)': b['cgst'],
-            'SGST (Books)': b['sgst'],
+            'IGST (2B)': g['igst'], 'CGST (2B)': g['cgst'], 'SGST (2B)': g['sgst'],
+            'IGST (Books)': b['igst'], 'CGST (Books)': b['cgst'], 'SGST (Books)': b['sgst'],
             'Total Tax (2B)': round(g['igst'] + g['cgst'] + g['sgst'], 2),
             'Total Tax (Books)': round(b['igst'] + b['cgst'] + b['sgst'], 2),
             'Tax Diff': round(b['_total_tax'] - g['_total_tax'], 2),
@@ -642,37 +607,33 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
         order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2,
                  'Invoice Correction Needed': 3, 'Date Mismatch': 4}
         matched_df['_o'] = matched_df['Status'].map(order).fillna(9)
-        matched_df = matched_df.sort_values(['_o']).drop(columns='_o').reset_index(drop=True)
+        matched_df = matched_df.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
 
     # Missing in 2B
-    missing_in_2b = books[~books.index.isin(matched_books)].copy()
-    missing_in_2b_out = pd.DataFrame({
-        'Invoice Date': missing_in_2b['invoice_date'],
-        'GSTIN': missing_in_2b['gstin'],
-        'Party Name': missing_in_2b['party_name'],
-        'Invoice No': missing_in_2b['invoice_no_raw'],
-        'Taxable': missing_in_2b['taxable'],
-        'IGST': missing_in_2b['igst'],
-        'CGST': missing_in_2b['cgst'],
-        'SGST': missing_in_2b['sgst'],
-        'Total Tax': missing_in_2b['_total_tax'],
+    miss_2b = books[~books.index.isin(matched_books)].copy()
+    missing_in_2b = pd.DataFrame({
+        'Invoice Date': miss_2b['invoice_date'],
+        'GSTIN': miss_2b['gstin'],
+        'Party Name': miss_2b['party_name'],
+        'Invoice No': miss_2b['invoice_no_raw'],
+        'Taxable': miss_2b['taxable'],
+        'IGST': miss_2b['igst'], 'CGST': miss_2b['cgst'], 'SGST': miss_2b['sgst'],
+        'Total Tax': miss_2b['_total_tax'],
     }).reset_index(drop=True)
 
     # Missing in Books
-    missing_in_books = gstr[~gstr.index.isin(matched_2b)].copy()
-    missing_in_books_out = pd.DataFrame({
-        'Invoice Date': missing_in_books['invoice_date'],
-        'GSTIN': missing_in_books['gstin'],
-        'Party Name': missing_in_books['party_name'],
-        'Invoice No': missing_in_books['invoice_no_raw'],
-        'Taxable': missing_in_books['taxable'],
-        'IGST': missing_in_books['igst'],
-        'CGST': missing_in_books['cgst'],
-        'SGST': missing_in_books['sgst'],
-        'Total Tax': missing_in_books['_total_tax'],
+    miss_books = gstr[~gstr.index.isin(matched_2b)].copy()
+    missing_in_books = pd.DataFrame({
+        'Invoice Date': miss_books['invoice_date'],
+        'GSTIN': miss_books['gstin'],
+        'Party Name': miss_books['party_name'],
+        'Invoice No': miss_books['invoice_no_raw'],
+        'Taxable': miss_books['taxable'],
+        'IGST': miss_books['igst'], 'CGST': miss_books['cgst'], 'SGST': miss_books['sgst'],
+        'Total Tax': miss_books['_total_tax'],
     }).reset_index(drop=True)
 
-    return matched_df, missing_in_2b_out, missing_in_books_out
+    return matched_df, missing_in_2b, missing_in_books
 
 
 def books_2b_counts(matched, missing_in_2b, missing_in_books):
@@ -691,6 +652,13 @@ def books_2b_counts(matched, missing_in_2b, missing_in_books):
 
 
 def load_books_3sheets(file):
+    """
+    Handles:
+      - 3 sheets: CGST, SGST, IGST (separate) -> merge
+      - 2 sheets: (CGST+SGST combined) + (IGST) -> merge
+      - 1 combined sheet -> return as-is
+    Merge key: GSTIN + Invoice No only (Date optional).
+    """
     file.seek(0)
     xl = pd.ExcelFile(file)
     sheets = xl.sheet_names
@@ -700,53 +668,84 @@ def load_books_3sheets(file):
     sgst_sheet = next((sheets[i] for i, s in enumerate(low) if 'sgst' in s), None)
     igst_sheet = next((sheets[i] for i, s in enumerate(low) if 'igst' in s), None)
 
+    def find_col(df, kws):
+        low_cols = [str(c).lower() for c in df.columns]
+        for kw in kws:
+            for i, c in enumerate(low_cols):
+                if kw in c:
+                    return df.columns[i]
+        return None
+
+    def std(df, tax_cols):
+        df.columns = [str(c).strip() for c in df.columns]
+        date_c = find_col(df, ['date'])
+        party_c = find_col(df, ['party', 'name', 'ledger'])
+        gstin_c = find_col(df, ['gstin'])
+        inv_c = find_col(df, ['invoice', 'inv no', 'voucher'])
+        taxable_c = find_col(df, ['taxable'])
+        out = pd.DataFrame(index=df.index)
+        out['Date'] = df[date_c] if date_c else ''
+        out['Party Name'] = df[party_c] if party_c else ''
+        out['GSTIN'] = df[gstin_c] if gstin_c else ''
+        out['Invoice No'] = df[inv_c] if inv_c else ''
+        out['Taxable'] = df[taxable_c] if taxable_c else 0
+        for tc in tax_cols:
+            amt_c = find_col(df, [tc.lower()])
+            out[tc] = df[amt_c] if amt_c else 0
+        return out
+
+    def normalize_keys(d):
+        d['GSTIN'] = d['GSTIN'].astype(str).str.strip().str.upper()
+        d['Invoice No'] = d['Invoice No'].astype(str).str.strip().str.upper()
+        return d
+
+    keys = ['GSTIN', 'Invoice No']
+
+    # Case A: 3 separate sheets
     if cgst_sheet and sgst_sheet and igst_sheet:
-        cgst = xl.parse(cgst_sheet)
-        sgst = xl.parse(sgst_sheet)
-        igst = xl.parse(igst_sheet)
-
-        def std(df, tax_col):
-            df.columns = [str(c).strip() for c in df.columns]
-            low_cols = [c.lower() for c in df.columns]
-            def find(kws):
-                for kw in kws:
-                    for i, c in enumerate(low_cols):
-                        if kw in c:
-                            return df.columns[i]
-                return None
-            date_c = find(['date'])
-            party_c = find(['party', 'name', 'ledger'])
-            gstin_c = find(['gstin'])
-            inv_c = find(['invoice', 'inv no', 'voucher'])
-            taxable_c = find(['taxable'])
-            amt_c = find([tax_col.lower()])
-            out = pd.DataFrame(index=df.index)
-            out['Date'] = df[date_c] if date_c else ''
-            out['Party Name'] = df[party_c] if party_c else ''
-            out['GSTIN'] = df[gstin_c] if gstin_c else ''
-            out['Invoice No'] = df[inv_c] if inv_c else ''
-            out['Taxable'] = df[taxable_c] if taxable_c else 0
-            out[tax_col] = df[amt_c] if amt_c else 0
-            return out
-
-        cgst_s = std(cgst, 'CGST')
-        sgst_s = std(sgst, 'SGST')
-        igst_s = std(igst, 'IGST')
-
-        keys = ['Date', 'GSTIN', 'Invoice No']
+        cgst_s = normalize_keys(std(xl.parse(cgst_sheet), ['CGST']))
+        sgst_s = normalize_keys(std(xl.parse(sgst_sheet), ['SGST']))
+        igst_s = normalize_keys(std(xl.parse(igst_sheet), ['IGST']))
         combined = cgst_s.merge(sgst_s[keys + ['SGST']], on=keys, how='outer')
         combined = combined.merge(igst_s[keys + ['IGST']], on=keys, how='outer')
         combined = combined.fillna({'CGST': 0, 'SGST': 0, 'IGST': 0, 'Taxable': 0})
         combined['Party Name'] = combined['Party Name'].fillna('')
         return combined.dropna(how='all')
-    else:
-        df = xl.parse(sheets[0])
-        df.columns = [str(c).strip() for c in df.columns]
-        return df.dropna(how='all')
+
+    # Case B: 2 sheets — CGST+SGST wali + IGST wali
+    if igst_sheet and (cgst_sheet or sgst_sheet):
+        other = cgst_sheet or sgst_sheet
+        df1 = xl.parse(other)
+        df1.columns = [str(c).strip() for c in df1.columns]
+        tax_cols_1 = []
+        if find_col(df1, ['cgst']):
+            tax_cols_1.append('CGST')
+        if find_col(df1, ['sgst', 'utgst']):
+            tax_cols_1.append('SGST')
+        s1 = std(df1, tax_cols_1)
+        if 'CGST' not in s1.columns: s1['CGST'] = 0
+        if 'SGST' not in s1.columns: s1['SGST'] = 0
+        s2 = std(xl.parse(igst_sheet), ['IGST'])
+
+        s1 = normalize_keys(s1)
+        s2 = normalize_keys(s2)
+
+        combined = s1.merge(s2[keys + ['IGST', 'Date']], on=keys, how='outer',
+                            suffixes=('', '_igst'))
+        combined['Date'] = combined['Date'].fillna(combined.get('Date_igst'))
+        combined = combined.drop(columns=['Date_igst'], errors='ignore')
+        combined = combined.fillna({'CGST': 0, 'SGST': 0, 'IGST': 0, 'Taxable': 0})
+        combined['Party Name'] = combined['Party Name'].fillna('')
+        return combined.dropna(how='all')
+
+    # Case C: single combined sheet
+    df = xl.parse(sheets[0])
+    df.columns = [str(c).strip() for c in df.columns]
+    return df.dropna(how='all')
 
 
 # --------------------------
-# Excel report — Purchase mode
+# Excel report — Purchase mode (untouched)
 # --------------------------
 STATUS_COLORS = {
     'Value Mismatch': '#FFEB9C', 'GSTIN Mismatch': '#FFC7CE', 'GSTIN Missing': '#E4DFEC',
@@ -1079,7 +1078,6 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         else:
             ws.write_blank(r, c, None, txt)
 
-    # NO Match Level column in output — only clear Status
     cols = ['Status', 'GSTIN', 'Party Name',
             'Invoice No (2B)', 'Invoice No (Books)',
             'Invoice Date (2B)', 'Invoice Date (Books)',
@@ -1280,7 +1278,7 @@ def parse_cdnr_json(file):
 
 
 # --------------------------
-# Sales mode
+# Sales mode (untouched)
 # --------------------------
 MODE_PURCHASE = "🧾 Purchase Register vs GSTR-2B"
 MODE_SALES = "📤 Sales Register vs GSTR-1 B2B (Portal)"
@@ -1597,13 +1595,14 @@ K_BOOKS = {
 
 def render_input_reconciliation():
     st.subheader("🔍 Input Reconciliation (CGST / SGST / IGST) vs GSTR-2B")
-    st.caption("Books file: 3 separate sheets (CGST / SGST / IGST) OR 1 combined sheet. Auto-merged. "
-               "Invoice No is NEVER a match criterion. Clear Status shown: Exact / Value / GSTIN / Invoice Correction / Date.")
+    st.caption("Books file: 1 combined sheet OR 2 sheets (CGST+SGST wali + IGST wali) auto-detected. "
+               "2-sheet case: CGST+SGST sheet -> 2B CGST+SGST (IGST skip); IGST sheet -> 2B IGST (CGST+SGST skip). "
+               "Status column shows clean labels only; match basis in Warning column.")
 
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("#### 1️⃣ Books Tax Data (CGST / SGST / IGST)")
-        books_file = st.file_uploader("Upload Excel / CSV (3 sheets or 1 combined)", type=['xlsx', 'xls', 'csv'],
+        books_file = st.file_uploader("Upload Excel / CSV (combined OR 2 sheets)", type=['xlsx', 'xls', 'csv'],
                                       key="books_file")
     with c2:
         st.markdown("#### 2️⃣ GSTR-2B")
@@ -1681,27 +1680,137 @@ def render_input_reconciliation():
         if st.button("🚀 Run Input Reconciliation", type="primary", use_container_width=True):
             with st.spinner("Jarvis Ultra is matching Books vs 2B..."):
                 try:
-                    books_norm = normalize_books_tax(books_raw, maps_b)
                     gstr_norm = normalize_df(gstr_raw, maps_g)
-                    books_norm = books_norm[books_norm['total_tax'].abs() > 0]
                     gstr_norm = gstr_norm[(gstr_norm['gstin'] != '') & (gstr_norm['invoice_no'] != '')]
-                    if books_norm.empty:
-                        st.error("Books data has no tax amounts. Check column mapping.")
+
+                    file_bytes = books_file.getvalue()
+                    xl = pd.ExcelFile(BytesIO(file_bytes))
+                    sheets = xl.sheet_names
+                    low = [s.lower().strip() for s in sheets]
+
+                    cgst_sheet = next((sheets[i] for i, s in enumerate(low) if 'cgst' in s), None)
+                    sgst_sheet = next((sheets[i] for i, s in enumerate(low) if 'sgst' in s), None)
+                    igst_sheet = next((sheets[i] for i, s in enumerate(low) if 'igst' in s), None)
+
+                    # ---------- Case 1: single combined sheet ----------
+                    if len(sheets) == 1:
+                        books_norm = normalize_books_tax(books_raw, maps_b)
+                        books_norm = books_norm[books_norm['total_tax'].abs() > 0]
+                        matched_b, missing_in_2b, missing_in_books = books_2b_match(
+                            books_norm, gstr_norm,
+                            amount_tolerance=amount_tol,
+                            fuzzy_threshold=fuzzy_th,
+                            date_tol=date_tol,
+                            ignore_date=ignore_date_flag)
+
+                    # ---------- Case 2: 2 sheets — CGST+SGST wali + IGST wali ----------
+                    elif igst_sheet and (cgst_sheet or sgst_sheet):
+                        other = cgst_sheet or sgst_sheet
+
+                        # Sheet 1: CGST+SGST (IGST skip)
+                        df1 = xl.parse(other)
+                        df1.columns = [str(c).strip() for c in df1.columns]
+                        maps_cs = dict(maps_b)
+                        maps_cs['igst'] = None
+                        books_cs = normalize_books_tax(df1, maps_cs)
+                        books_cs = books_cs[books_cs['total_tax'].abs() > 0]
+                        books_cs['igst'] = 0.0
+                        books_cs['total_tax'] = books_cs['cgst'] + books_cs['sgst']
+
+                        m_cs, miss_cs_2b, _ = books_2b_match(
+                            books_cs, gstr_norm,
+                            amount_tolerance=amount_tol, fuzzy_threshold=fuzzy_th,
+                            date_tol=date_tol, ignore_date=ignore_date_flag,
+                            active_heads=('cgst', 'sgst'))
+
+                        # Sheet 2: IGST (CGST/SGST skip)
+                        df2 = xl.parse(igst_sheet)
+                        df2.columns = [str(c).strip() for c in df2.columns]
+                        maps_ig = dict(maps_b)
+                        maps_ig['cgst'] = None
+                        maps_ig['sgst'] = None
+                        books_ig = normalize_books_tax(df2, maps_ig)
+                        books_ig = books_ig[books_ig['total_tax'].abs() > 0]
+                        books_ig['cgst'] = 0.0
+                        books_ig['sgst'] = 0.0
+                        books_ig['total_tax'] = books_ig['igst']
+
+                        m_ig, miss_ig_2b, _ = books_2b_match(
+                            books_ig, gstr_norm,
+                            amount_tolerance=amount_tol, fuzzy_threshold=fuzzy_th,
+                            date_tol=date_tol, ignore_date=ignore_date_flag,
+                            active_heads=('igst',))
+
+                        # Combine matched
+                        if m_cs.empty and m_ig.empty:
+                            matched_b = pd.DataFrame()
+                        else:
+                            matched_b = pd.concat([m_cs, m_ig], ignore_index=True)
+                            if not matched_b.empty:
+                                matched_b['_k'] = matched_b['GSTIN'].astype(str) + '|' + \
+                                                  matched_b['Invoice No (2B)'].astype(str)
+                                matched_b = matched_b.groupby('_k', as_index=False).agg({
+                                    'Status': 'first',
+                                    'GSTIN': 'first',
+                                    'Party Name': 'first',
+                                    'Invoice No (2B)': 'first',
+                                    'Invoice No (Books)': 'first',
+                                    'Invoice Date (2B)': 'first',
+                                    'Invoice Date (Books)': 'first',
+                                    'Taxable (2B)': 'first',
+                                    'IGST (2B)': 'first', 'CGST (2B)': 'first', 'SGST (2B)': 'first',
+                                    'IGST (Books)': 'sum', 'CGST (Books)': 'sum', 'SGST (Books)': 'sum',
+                                    'Total Tax (2B)': 'first',
+                                    'Total Tax (Books)': 'sum',
+                                    'Fuzzy Score': 'max',
+                                    'Warning': lambda x: '; '.join(sorted(set(filter(None, x)))),
+                                }).drop(columns=['_k'])
+                                matched_b['Tax Diff'] = (matched_b['Total Tax (Books)'] -
+                                                         matched_b['Total Tax (2B)']).round(2)
+                                order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2,
+                                         'Invoice Correction Needed': 3, 'Date Mismatch': 4}
+                                matched_b['_o'] = matched_b['Status'].map(order).fillna(9)
+                                matched_b = matched_b.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
+
+                        # Missing in 2B: union
+                        miss_parts = [x for x in (miss_cs_2b, miss_ig_2b) if not x.empty]
+                        if miss_parts:
+                            missing_in_2b = pd.concat(miss_parts, ignore_index=True)
+                            missing_in_2b['_k'] = missing_in_2b['GSTIN'].astype(str) + '|' + \
+                                                  missing_in_2b['Invoice No'].astype(str)
+                            missing_in_2b = missing_in_2b.drop_duplicates(subset=['_k']).drop(columns=['_k'])
+                        else:
+                            missing_in_2b = pd.DataFrame()
+
+                        # Missing in Books
+                        matched_2b_keys = set()
+                        if not matched_b.empty:
+                            matched_2b_keys = set(matched_b['GSTIN'].astype(str) + '|' +
+                                                  matched_b['Invoice No (2B)'].astype(str))
+                        gstr_keys = gstr_norm['gstin'].astype(str) + '|' + gstr_norm['invoice_no_raw'].astype(str)
+                        mb = gstr_norm[~gstr_keys.isin(matched_2b_keys)].copy()
+                        missing_in_books = pd.DataFrame({
+                            'Invoice Date': mb['invoice_date'],
+                            'GSTIN': mb['gstin'],
+                            'Party Name': mb['party_name'],
+                            'Invoice No': mb['invoice_no_raw'],
+                            'Taxable': mb['taxable'],
+                            'IGST': mb['igst'], 'CGST': mb['cgst'], 'SGST': mb['sgst'],
+                            'Total Tax': mb['total_tax'],
+                        }).reset_index(drop=True)
+                    else:
+                        st.error("Tally file me ya to ek combined sheet honi chahiye, ya CGST/SGST + IGST ki alag sheets.")
                         return
-                    if gstr_norm.empty:
-                        st.error("GSTR-2B data has no valid rows. Check column mapping.")
-                        return
-                    matched_b, m_2b, m_books = books_2b_match(
-                        books_norm, gstr_norm,
-                        amount_tolerance=amount_tol,
-                        fuzzy_threshold=fuzzy_th,
-                        date_tol=date_tol,
-                        ignore_date=ignore_date_flag)
-                    counts = books_2b_counts(matched_b, m_2b, m_books)
+
+                    counts = books_2b_counts(matched_b, missing_in_2b, missing_in_books)
                     st.session_state['books_res'] = {
-                        'matched': matched_b, 'missing_in_2b': m_2b, 'missing_in_books': m_books,
-                        'counts': counts, 'tol': amount_tol,
-                        'date_tol': date_tol, 'ignore_date': ignore_date_flag,
+                        'matched': matched_b,
+                        'missing_in_2b': missing_in_2b,
+                        'missing_in_books': missing_in_books,
+                        'counts': counts,
+                        'tol': amount_tol,
+                        'date_tol': date_tol,
+                        'ignore_date': ignore_date_flag,
                     }
                 except Exception as e:
                     st.error(f"Matching error: {e}")
@@ -1751,23 +1860,26 @@ def render_input_reconciliation():
 
     with st.expander("📖 Guide - Input Reconciliation"):
         st.markdown("""
-        **Books file:** 3 sheets (CGST, SGST, IGST) auto-merged OR 1 combined sheet.
+        **Books file:** 1 combined sheet (CGST+SGST+IGST) OR 2 sheets (CGST+SGST wali + IGST wali) auto-detected.
+
+        **2-sheet case:** CGST+SGST sheet -> 2B CGST+SGST (IGST skip); IGST sheet -> 2B IGST (CGST+SGST skip).
 
         **Clear Status (filterable in Excel/UI):**
         - **Value Mismatch** — CGST/SGST/IGST diff > Amount Tolerance
-        - **GSTIN Mismatch** — GSTIN differs between Books and 2B
+        - **GSTIN Mismatch** — GSTIN differs; matched on invoice+amount or amount+date
         - **Invoice Correction Needed** — Amounts match, but Invoice No differs
         - **Date Mismatch** — Date diff > Date Tolerance
         - **Exact Match** — All values match
         - **Missing in 2B** — In Books, not in GSTR-2B
         - **Missing in Books** — In GSTR-2B, not in Books
 
+        **Status column:** only clean label. **Warning column:** match basis.
         **Date Tolerance = 0 → STRICT:** 1 day diff = Date Mismatch. To turn OFF date check, tick **Ignore Date completely**.
         """)
 
 
 # --------------------------
-# Sidebar
+# Sidebar (untouched)
 # --------------------------
 st.markdown('<div class="main-header">🤖 Jarvis Ultra</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-header">(powerful reconciliation platform)</div>', unsafe_allow_html=True)
@@ -1993,10 +2105,11 @@ with tab2:
     - B2C rows skipped
 
     **Mode 3 — Input Reconciliation (Books vs GSTR-2B)**
-    - Books file: 3 separate sheets (CGST / SGST / IGST) auto-merged OR 1 combined sheet
+    - Books file: 1 combined sheet OR 2 sheets (CGST+SGST wali + IGST wali) auto-detected
+    - 2-sheet case: CGST+SGST sheet -> 2B CGST+SGST (IGST skip); IGST sheet -> 2B IGST (CGST+SGST skip)
     - Smart matching internally; output shows **clear Status only** (no L codes):
         - **Value Mismatch** — Amount diff > tolerance
-        - **GSTIN Mismatch** — GSTIN differs
+        - **GSTIN Mismatch** — GSTIN differs; matched on invoice+amount or amount+date
         - **Invoice Correction Needed** — Amounts match, Invoice No differs
         - **Date Mismatch** — Date diff > tolerance
         - **Exact Match** — All match
@@ -2011,7 +2124,7 @@ with tab2:
 with tab3:
     st.markdown("### About Jarvis Ultra")
     st.markdown("""
-    - **Version:** 4.2 Final
+    - **Version:** 4.3 Final
     - **Modes:** Purchase vs 2B | Sales vs GSTR-1 | Input Reconciliation (Books vs 2B)
     - **Privacy:** 100% local — data never leaves your computer
     - **Built with:** Streamlit, pandas, rapidfuzz, xlsxwriter
