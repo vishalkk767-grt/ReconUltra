@@ -4,7 +4,7 @@ Jarvis Ultra (Powerful Reconciliation Platform) — v4.4 Final
 Modes:
   1. Purchase Register vs GSTR-2B (invoice-wise, ITC) — zero-drop + Invoice No Mismatch / Value Mismatch side-by-side
   2. Sales Register vs GSTR-1 B2B (Portal) — untouched
-  3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — untouched
+  3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — GSTIN (2B) & GSTIN (Books) side-by-side
 """
 
 import streamlit as st
@@ -450,11 +450,11 @@ def compute_itc(matched, missing, extra):
 
 
 # ============================================================
-# INPUT RECONCILIATION — 3RD OPTION (UNTOUCHED)
+# INPUT RECONCILIATION — 3RD OPTION (GSTIN side-by-side)
 # ============================================================
 
 INPUT_MATCH_COLS = [
-    'Status', 'GSTIN', 'Party Name',
+    'Status', 'GSTIN (2B)', 'GSTIN (Books)', 'Party Name',
     'Invoice No (2B)', 'Invoice No (Books)',
     'Invoice Date (2B)', 'Invoice Date (Books)',
     'Taxable (2B)',
@@ -599,7 +599,8 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88,
 
         matched_rows.append({
             'Status': status,
-            'GSTIN': g['gstin'] or b['gstin'],
+            'GSTIN (2B)': g['gstin'],
+            'GSTIN (Books)': b['gstin'],
             'Party Name': g['party_name'] or b['party_name'],
             'Invoice No (2B)': g['invoice_no_raw'],
             'Invoice No (Books)': b['invoice_no_raw'],
@@ -1083,7 +1084,7 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         else:
             ws.write_blank(r, c, None, txt)
 
-    cols = ['Status', 'GSTIN', 'Party Name',
+    cols = ['Status', 'GSTIN (2B)', 'GSTIN (Books)', 'Party Name',
             'Invoice No (2B)', 'Invoice No (Books)',
             'Invoice Date (2B)', 'Invoice Date (Books)',
             'Taxable (2B)', 'IGST (2B)', 'CGST (2B)', 'SGST (2B)',
@@ -1096,18 +1097,19 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
     for i, rec in enumerate(recs):
         r = i + 1
         ws_m.write_string(r, 0, str(rec.get('Status', '')), txt)
-        ws_m.write_string(r, 1, str(rec.get('GSTIN', '')), txt)
-        ws_m.write_string(r, 2, str(rec.get('Party Name', '')), txt)
-        ws_m.write_string(r, 3, str(rec.get('Invoice No (2B)', '')), txt)
-        ws_m.write_string(r, 4, str(rec.get('Invoice No (Books)', '')), txt)
-        put_date(ws_m, r, 5, rec.get('Invoice Date (2B)', ''))
-        put_date(ws_m, r, 6, rec.get('Invoice Date (Books)', ''))
-        for c, k in ((7, 'Taxable (2B)'), (8, 'IGST (2B)'), (9, 'CGST (2B)'), (10, 'SGST (2B)'),
-                     (11, 'IGST (Books)'), (12, 'CGST (Books)'), (13, 'SGST (Books)'),
-                     (14, 'Total Tax (2B)'), (15, 'Total Tax (Books)'), (16, 'Tax Diff')):
+        ws_m.write_string(r, 1, str(rec.get('GSTIN (2B)', rec.get('GSTIN', ''))), txt)
+        ws_m.write_string(r, 2, str(rec.get('GSTIN (Books)', rec.get('GSTIN', ''))), txt)
+        ws_m.write_string(r, 3, str(rec.get('Party Name', '')), txt)
+        ws_m.write_string(r, 4, str(rec.get('Invoice No (2B)', '')), txt)
+        ws_m.write_string(r, 5, str(rec.get('Invoice No (Books)', '')), txt)
+        put_date(ws_m, r, 6, rec.get('Invoice Date (2B)', ''))
+        put_date(ws_m, r, 7, rec.get('Invoice Date (Books)', ''))
+        for c, k in ((8, 'Taxable (2B)'), (9, 'IGST (2B)'), (10, 'CGST (2B)'), (11, 'SGST (2B)'),
+                     (12, 'IGST (Books)'), (13, 'CGST (Books)'), (14, 'SGST (Books)'),
+                     (15, 'Total Tax (2B)'), (16, 'Total Tax (Books)'), (17, 'Tax Diff')):
             ws_m.write_number(r, c, float(rec.get(k, 0) or 0), money)
-        ws_m.write_number(r, 17, float(rec.get('Fuzzy Score', 0) or 0), txt)
-        ws_m.write_string(r, 18, str(rec.get('Warning', '')), txt)
+        ws_m.write_number(r, 18, float(rec.get('Fuzzy Score', 0) or 0), txt)
+        ws_m.write_string(r, 19, str(rec.get('Warning', '')), txt)
     last_m = max(len(recs) + 1, 2)
     for c, h in enumerate(cols):
         if h in ('Taxable (2B)', 'IGST (2B)', 'CGST (2B)', 'SGST (2B)', 'IGST (Books)',
@@ -1118,7 +1120,7 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         elif h == 'Warning':
             ws_m.set_column(c, c, 55)
         else:
-            ws_m.set_column(c, c, 16)
+            ws_m.set_column(c, c, 18)
     ws_m.freeze_panes(1, 0)
     ws_m.autofilter(0, 0, max(len(recs), 1), len(cols) - 1)
 
@@ -1186,9 +1188,9 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         ('Total Tax (2B) - matched', float(matched['Total Tax (2B)'].sum()) if not matched.empty else 0),
         ('Total Tax (Books) - matched', float(matched['Total Tax (Books)'].sum()) if not matched.empty else 0),
         ('ITC Matched (min per head)', float(
-            (matched[['IGST (Books)', 'IGST (2B)']].min(axis=1).sum() +
-             matched[['CGST (Books)', 'CGST (2B)']].min(axis=1).sum() +
-             matched[['SGST (Books)', 'SGST (2B)']].min(axis=1).sum())
+            (np.minimum(matched['IGST (Books)'], matched['IGST (2B)']).sum() +
+             np.minimum(matched['CGST (Books)'], matched['CGST (2B)']).sum() +
+             np.minimum(matched['SGST (Books)'], matched['SGST (2B)']).sum())
         ) if not matched.empty else 0),
     ]
     for i, (lab, val) in enumerate(rows):
@@ -1744,12 +1746,13 @@ def render_input_reconciliation():
                         else:
                             parts = [x for x in (m_cs, m_ig) if not x.empty]
                             matched_b = pd.concat(parts, ignore_index=True)
-                            if not matched_b.empty and 'GSTIN' in matched_b.columns:
-                                matched_b['_k'] = matched_b['GSTIN'].astype(str) + '|' + \
+                            if not matched_b.empty and 'GSTIN (2B)' in matched_b.columns:
+                                matched_b['_k'] = matched_b['GSTIN (2B)'].astype(str) + '|' + \
                                                   matched_b['Invoice No (2B)'].astype(str)
                                 matched_b = matched_b.groupby('_k', as_index=False).agg({
                                     'Status': 'first',
-                                    'GSTIN': 'first',
+                                    'GSTIN (2B)': 'first',
+                                    'GSTIN (Books)': 'first',
                                     'Party Name': 'first',
                                     'Invoice No (2B)': 'first',
                                     'Invoice No (Books)': 'first',
@@ -1781,7 +1784,7 @@ def render_input_reconciliation():
 
                         matched_2b_keys = set()
                         if not matched_b.empty:
-                            matched_2b_keys = set(matched_b['GSTIN'].astype(str) + '|' +
+                            matched_2b_keys = set(matched_b['GSTIN (2B)'].astype(str) + '|' +
                                                   matched_b['Invoice No (2B)'].astype(str))
                         gstr_keys = gstr_norm['gstin'].astype(str) + '|' + gstr_norm['invoice_no_raw'].astype(str)
                         mb = gstr_norm[~gstr_keys.isin(matched_2b_keys)].copy()
@@ -2073,12 +2076,12 @@ with tab2:
     ### Jarvis Ultra Reconciliation Guide
     - **Mode 1 (Purchase vs GSTR-2B):** Zero-drop matching; blank/deleted Books invoice numbers pair side-by-side with `Invoice No Mismatch` (or `Value Mismatch` if amount differs).
     - **Mode 2 (Sales vs GSTR-1):** Untouched.
-    - **Mode 3 (Input Reconciliation):** Untouched.
+    - **Mode 3 (Input Reconciliation):** `GSTIN (2B)` aur `GSTIN (Books)` side-by-side.
     """)
 
 with tab3:
     st.markdown("### About Jarvis Ultra")
-    st.markdown("- **Version:** 4.4 Final (Purchase Zero-Drop Patch)")
+    st.markdown("- **Version:** 4.4 Final (Purchase Zero-Drop + Mode 3 GSTIN Side-by-Side)")
 
 st.markdown("---")
 st.caption("Jarvis Ultra • (powerful reconciliation platform)")
