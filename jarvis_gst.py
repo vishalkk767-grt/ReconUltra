@@ -4,7 +4,7 @@ Jarvis Ultra (Powerful Reconciliation Platform) — v4.4 Final
 Modes:
   1. Purchase Register vs GSTR-2B (invoice-wise, ITC) — zero-drop + Invoice No Mismatch / Value Mismatch side-by-side
   2. Sales Register vs GSTR-1 B2B (Portal) — untouched
-  3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — GSTIN (2B) & GSTIN (Books) side-by-side
+  3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — GSTIN (2B) & GSTIN (Books) side-by-side + zero-drop fixes
 """
 
 import streamlit as st
@@ -450,7 +450,7 @@ def compute_itc(matched, missing, extra):
 
 
 # ============================================================
-# INPUT RECONCILIATION — 3RD OPTION (GSTIN side-by-side)
+# INPUT RECONCILIATION — 3RD OPTION (GSTIN side-by-side + zero-drop fixes)
 # ============================================================
 
 INPUT_MATCH_COLS = [
@@ -724,10 +724,17 @@ def load_books_3sheets(file):
         s1 = normalize_keys(s1)
         s2 = normalize_keys(s2)
 
-        combined = s1.merge(s2[keys + ['IGST', 'Date']], on=keys, how='outer',
-                            suffixes=('', '_igst'))
+        # Preserve blank/deleted Invoice No rows without cross-merging collisions
+        s1_blank = s1[s1['Invoice No'].isin(['', 'NAN', 'NONE'])].copy()
+        s2_blank = s2[s2['Invoice No'].isin(['', 'NAN', 'NONE'])].copy()
+        s1_valid = s1[~s1.index.isin(s1_blank.index)].copy()
+        s2_valid = s2[~s2.index.isin(s2_blank.index)].copy()
+
+        combined = s1_valid.merge(s2_valid[keys + ['IGST', 'Date']], on=keys, how='outer',
+                                  suffixes=('', '_igst'))
         combined['Date'] = combined['Date'].fillna(combined.get('Date_igst'))
         combined = combined.drop(columns=['Date_igst'], errors='ignore')
+        combined = pd.concat([combined, s1_blank, s2_blank], ignore_index=True)
         combined = combined.fillna({'CGST': 0, 'SGST': 0, 'IGST': 0, 'Taxable': 0})
         combined['Party Name'] = combined['Party Name'].fillna('')
         return combined.dropna(how='all')
@@ -1697,7 +1704,6 @@ def render_input_reconciliation():
 
                     if len(sheets) == 1:
                         books_norm = normalize_books_tax(books_raw, maps_b)
-                        books_norm = books_norm[books_norm['total_tax'].abs() > 0]
                         matched_b, missing_in_2b, missing_in_books = books_2b_match(
                             books_norm, gstr_norm,
                             amount_tolerance=amount_tol,
@@ -1714,7 +1720,6 @@ def render_input_reconciliation():
                         maps_cs = dict(maps_b)
                         maps_cs['igst'] = None
                         books_cs = normalize_books_tax(df1, maps_cs)
-                        books_cs = books_cs[books_cs['total_tax'].abs() > 0]
                         books_cs['igst'] = 0.0
                         books_cs['total_tax'] = books_cs['cgst'] + books_cs['sgst']
 
@@ -1730,7 +1735,6 @@ def render_input_reconciliation():
                         maps_ig['cgst'] = None
                         maps_ig['sgst'] = None
                         books_ig = normalize_books_tax(df2, maps_ig)
-                        books_ig = books_ig[books_ig['total_tax'].abs() > 0]
                         books_ig['cgst'] = 0.0
                         books_ig['sgst'] = 0.0
                         books_ig['total_tax'] = books_ig['igst']
@@ -1776,9 +1780,11 @@ def render_input_reconciliation():
                         miss_parts = [x for x in (miss_cs_2b, miss_ig_2b) if not x.empty]
                         if miss_parts:
                             missing_in_2b = pd.concat(miss_parts, ignore_index=True)
-                            missing_in_2b['_k'] = missing_in_2b['GSTIN'].astype(str) + '|' + \
-                                                  missing_in_2b['Invoice No'].astype(str)
-                            missing_in_2b = missing_in_2b.drop_duplicates(subset=['_k']).drop(columns=['_k'])
+                            non_blank = missing_in_2b['Invoice No'].astype(str).str.strip() != ''
+                            dedup_nb = missing_in_2b[non_blank].drop_duplicates(
+                                subset=['GSTIN', 'Invoice No', 'Total Tax'], keep='first'
+                            )
+                            missing_in_2b = pd.concat([dedup_nb, missing_in_2b[~non_blank]], ignore_index=True)
                         else:
                             missing_in_2b = pd.DataFrame()
 
@@ -2076,12 +2082,12 @@ with tab2:
     ### Jarvis Ultra Reconciliation Guide
     - **Mode 1 (Purchase vs GSTR-2B):** Zero-drop matching; blank/deleted Books invoice numbers pair side-by-side with `Invoice No Mismatch` (or `Value Mismatch` if amount differs).
     - **Mode 2 (Sales vs GSTR-1):** Untouched.
-    - **Mode 3 (Input Reconciliation):** `GSTIN (2B)` aur `GSTIN (Books)` side-by-side.
+    - **Mode 3 (Input Reconciliation):** `GSTIN (2B)` aur `GSTIN (Books)` side-by-side + zero-drop fixes.
     """)
 
 with tab3:
     st.markdown("### About Jarvis Ultra")
-    st.markdown("- **Version:** 4.4 Final (Purchase Zero-Drop + Mode 3 GSTIN Side-by-Side)")
+    st.markdown("- **Version:** 4.4 Final (Purchase Zero-Drop + Mode 3 GSTIN Side-by-Side + Zero-Drop)")
 
 st.markdown("---")
 st.caption("Jarvis Ultra • (powerful reconciliation platform)")
