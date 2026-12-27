@@ -1,10 +1,14 @@
 """
-Jarvis Ultra (Powerful Reconciliation Platform) — v4.4 Final
+Jarvis Ultra (Powerful Reconciliation Platform) — v4.5 Final
 --------------------------------------------------
 Modes:
-1. Purchase Register vs GSTR-2B (invoice-wise, ITC) — zero-drop + Invoice No Mismatch / Value Mismatch side-by-side
+1. Purchase Register vs GSTR-2B (invoice-wise, ITC) — zero-drop
 2. Sales Register vs GSTR-1 B2B (Portal) — untouched
-3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — GSTIN (2B) & GSTIN (Books) side-by-side + zero-drop fixes
+3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — Mode 1 jaisa zero-drop:
+   - Blank invoice no wale rows side-by-side Matched me dikhte hain
+   - Status: Invoice No Mismatch (jaise Mode 1)
+   - GSTIN (2B) & GSTIN (Books) side-by-side
+   - Koi row skip nahi hoti
 """
 
 import streamlit as st
@@ -401,7 +405,7 @@ def compute_itc(matched, missing, extra):
     return books, gstr, itc
 
 # ============================================================
-# INPUT RECONCILIATION — MODE 3 (ZERO-DROP + BLANK INV = 'nan')
+# INPUT RECONCILIATION — MODE 3 (MODE 1 JAISA ZERO-DROP)
 # ============================================================
 INPUT_MATCH_COLS = [
     'Status', 'GSTIN (2B)', 'GSTIN (Books)', 'Party Name',
@@ -485,7 +489,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
             matched_books.add(b_idx)
             matched_2b.add(g_idx)
 
-    # STEP 2: Same GSTIN + Amount + Date
+    # STEP 2: Same GSTIN + Amount + Date (blank invoice no wale Books bhi allow)
     for b_idx, b in books.iterrows():
         if b_idx in matched_books or not b['gstin']:
             continue
@@ -540,13 +544,20 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
         amt_diff = any(abs(b[h] - g[h]) > tol for h in active_heads)
         date_bad = (eff_date_tol is not None) and (dd is not None) and (dd > eff_date_tol)
         gstin_bad = bool(b['gstin'] and g['gstin'] and b['gstin'] != g['gstin'])
-        inv_bad = (bool(b['invoice_no_clean']) and bool(g['invoice_no']) and b['invoice_no_clean'] != g['invoice_no'])
+        # Invoice mismatch: blank vs non-blank bhi mismatch
+        inv_b = str(b['invoice_no_raw']).strip().upper()
+        inv_g = str(g['invoice_no_raw']).strip().upper()
+        inv_bad = (inv_b != inv_g) and (inv_b != '' or inv_g != '')
+        if inv_b == 'NAN':
+            inv_bad = (inv_g != '' and inv_g != 'NAN')
+        if inv_g == 'NAN' or inv_g == '':
+            inv_bad = (inv_b != '' and inv_b != 'NAN')
         if amt_diff:
             status = 'Value Mismatch'
         elif gstin_bad:
             status = 'GSTIN Mismatch'
         elif inv_bad and step != 'STEP1':
-            status = 'Invoice Correction Needed'
+            status = 'Invoice No Mismatch'
         elif date_bad:
             status = 'Date Mismatch'
         else:
@@ -581,11 +592,10 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
     if matched_df.empty:
         matched_df = pd.DataFrame(columns=INPUT_MATCH_COLS)
     else:
-        order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice Correction Needed': 3, 'Date Mismatch': 4}
+        order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice No Mismatch': 3, 'Date Mismatch': 4}
         matched_df['_o'] = matched_df['Status'].map(order).fillna(9)
         matched_df = matched_df.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
 
-    # Zero-drop: ALL unmatched Books rows (including blank/nan Invoice No) stay in missing_in_2b
     miss_2b = books[~books.index.isin(matched_books)].copy()
     miss_2b_inv = miss_2b['invoice_no_raw'].apply(_preserve_inv_raw)
     missing_in_2b = pd.DataFrame({
@@ -623,7 +633,7 @@ def books_2b_counts(matched, missing_in_2b, missing_in_books):
         'exact': g('Exact Match'),
         'value': g('Value Mismatch'),
         'gstin': g('GSTIN Mismatch'),
-        'inv_corr': g('Invoice Correction Needed'),
+        'inv_corr': g('Invoice No Mismatch'),
         'date': g('Date Mismatch'),
         'missing_in_2b': len(missing_in_2b),
         'missing_in_books': len(missing_in_books),
@@ -1050,7 +1060,7 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         'Exact Match': '#C6EFCE',
         'Value Mismatch': '#FFEB9C',
         'GSTIN Mismatch': '#FFC7CE',
-        'Invoice Correction Needed': '#DDEBF7',
+        'Invoice No Mismatch': '#DDEBF7',
         'Date Mismatch': '#FFF2CC',
     }
     for st, colr in status_colors.items():
@@ -1102,7 +1112,7 @@ def to_excel_books_2b(matched, missing_in_2b, missing_in_books, tol, date_tol, i
         ('  Exact Match', int((matched['Status'] == 'Exact Match').sum()) if not matched.empty else 0),
         ('  Value Mismatch', int((matched['Status'] == 'Value Mismatch').sum()) if not matched.empty else 0),
         ('  GSTIN Mismatch', int((matched['Status'] == 'GSTIN Mismatch').sum()) if not matched.empty else 0),
-        ('  Invoice Correction Needed', int((matched['Status'] == 'Invoice Correction Needed').sum()) if not matched.empty else 0),
+        ('  Invoice No Mismatch', int((matched['Status'] == 'Invoice No Mismatch').sum()) if not matched.empty else 0),
         ('  Date Mismatch', int((matched['Status'] == 'Date Mismatch').sum()) if not matched.empty else 0),
         ('Missing in 2B (In Books, not in GSTR-2B)', len(missing_in_2b)),
         ('Missing in Books (In GSTR-2B, not in Books)', len(missing_in_books)),
@@ -1507,7 +1517,7 @@ def render_input_reconciliation():
     st.subheader("🔍 Input Reconciliation (CGST / SGST / IGST) vs GSTR-2B")
     st.caption(
         "Books file: 1 combined sheet OR 2 sheets (Sheet 1 = CGST+SGST, Sheet 2 = IGST) OR 3 sheets. "
-        "Zero-drop mode: blank/deleted Invoice No rows are never skipped (shown as 'nan')."
+        "Zero-drop mode (Mode 1 jaisa): blank/deleted Invoice No rows side-by-side Matched me dikhte hain, status Invoice No Mismatch."
     )
     c1, c2 = st.columns(2)
     with c1:
@@ -1651,7 +1661,7 @@ def render_input_reconciliation():
                                     'Warning': lambda x: '; '.join(sorted(set(filter(None, x)))),
                                 }).drop(columns=['_k'])
                                 matched_b['Tax Diff'] = (matched_b['Total Tax (Books)'] - matched_b['Total Tax (2B)']).round(2)
-                                order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice Correction Needed': 3, 'Date Mismatch': 4}
+                                order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice No Mismatch': 3, 'Date Mismatch': 4}
                                 matched_b['_o'] = matched_b['Status'].map(order).fillna(9)
                                 matched_b = matched_b.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
 
@@ -1716,7 +1726,7 @@ def render_input_reconciliation():
             b = st.columns(4)
             b[0].metric("Value Mismatch", c['value'])
             b[1].metric("GSTIN Mismatch", c['gstin'])
-            b[2].metric("Invoice Correction", c['inv_corr'])
+            b[2].metric("Invoice No Mismatch", c['inv_corr'])
             b[3].metric("Date Mismatch", c['date'])
             st.download_button(
                 label="📥 Download Input Reconciliation Excel",
@@ -1930,12 +1940,12 @@ with tab1:
 with tab2:
     st.markdown("""
     ### Jarvis Ultra Reconciliation Guide
-    - **Mode 1 (Purchase vs GSTR-2B):** Zero-drop matching; blank/deleted Books invoice numbers pair side-by-side with `Invoice No Mismatch` (or `Value Mismatch` if amount differs).
+    - **Mode 1 (Purchase vs GSTR-2B):** Zero-drop matching; blank/deleted Books invoice numbers pair side-by-side with `Invoice No Mismatch`.
     - **Mode 2 (Sales vs GSTR-1):** Untouched.
-    - **Mode 3 (Input Reconciliation):** `GSTIN (2B)` aur `GSTIN (Books)` side-by-side + zero-drop fixes (`nan` preserved).
+    - **Mode 3 (Input Reconciliation):** Mode 1 jaisa zero-drop — blank/deleted Invoice No rows side-by-side `Matched` me dikhte hain, status `Invoice No Mismatch`; GSTIN (2B) & GSTIN (Books) side-by-side.
     """)
 with tab3:
     st.markdown("### About Jarvis Ultra")
-    st.markdown("- **Version:** 4.4 Final (Purchase Zero-Drop + Mode 3 GSTIN Side-by-Side + Zero-Drop)")
+    st.markdown("- **Version:** 4.5 Final (Mode 3 Zero-Drop + Invoice No Mismatch)")
     st.markdown("---")
     st.caption("Jarvis Ultra • (powerful reconciliation platform)")
