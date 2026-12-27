@@ -1,5 +1,5 @@
 """
-Jarvis Ultra (Powerful Reconciliation Platform) — v4.7 Final
+Jarvis Ultra (Powerful Reconciliation Platform) — v4.8 Final
 --------------------------------------------------
 Modes:
 1. Purchase Register vs GSTR-2B — untouched
@@ -741,19 +741,39 @@ def load_books_3sheets(file):
     sheets = xl.sheet_names
 
     def find_col(df, kws):
-        low_cols = [str(c).lower() for c in df.columns]
+        """Prefer specific matches; skip Voucher Type / category-like columns for inv search."""
+        low_cols = [str(c).lower().strip() for c in df.columns]
+        inv_like = any('inv' in k or 'voucher' in k or 'bill' in k or 'inum' in k for k in kws)
+        skip_tokens = ('type', 'category', 'nature', 'particular', 'ledger', 'name', 'status', 'series')
+        best, best_score = None, -1
         for kw in kws:
+            kw_l = kw.lower().strip()
             for i, c in enumerate(low_cols):
-                if kw in c:
-                    return df.columns[i]
-        return None
+                if kw_l not in c:
+                    continue
+                if inv_like and any(tok in c for tok in skip_tokens) and not any(
+                    x in c for x in ('no', 'num', 'number', 'inum', 'ref')
+                ):
+                    continue
+                if c == kw_l:
+                    score = 1000 + len(kw_l)
+                elif c.startswith(kw_l) or c.endswith(kw_l):
+                    score = 500 + len(kw_l)
+                else:
+                    score = 100 + len(kw_l)
+                if inv_like and any(x in c for x in ('no', 'num', 'number', 'inum')):
+                    score += 50
+                if score > best_score:
+                    best_score = score
+                    best = df.columns[i]
+        return best
 
     def std(df, tax_cols):
         df.columns = [str(c).strip() for c in df.columns]
         date_c = find_col(df, ['date'])
         party_c = find_col(df, ['party', 'name', 'ledger', 'particulars'])
         gstin_c = find_col(df, ['gstin'])
-        inv_c = find_col(df, ['invoice', 'inv no', 'voucher'])
+        inv_c = find_col(df, ['invoice no', 'invoice number', 'inv no', 'bill no', 'voucher no', 'vch no', 'voucher number', 'inum', 'reference no'])
         taxable_c = find_col(df, ['taxable'])
         out = pd.DataFrame(index=df.index)
         out['Date'] = df[date_c] if date_c else ''
@@ -1442,12 +1462,40 @@ def to_excel_sales(m, nip, nib, c):
     return out
 
 def auto_select(cols, keywords):
-    low = [c.lower() for c in cols]
+    """Pick best column for keywords. Prefer longer/specific matches; skip type/category columns for inv keywords."""
+    if not cols:
+        return None
+    low = [str(c).lower().strip() for c in cols]
+    inv_like = any(k in ('invoice', 'inv no', 'inum', 'voucher', 'bill no', 'vch no', 'reference')
+                   or 'invoice' in k or 'voucher no' in k for k in keywords)
+    skip_tokens = ('type', 'category', 'nature', 'particular', 'ledger', 'name', 'status', 'series')
+
+    best = None
+    best_score = -1
     for kw in keywords:
+        kw_l = kw.lower().strip()
         for i, c in enumerate(low):
-            if kw in c:
-                return cols[i]
-    return None
+            if kw_l not in c:
+                continue
+            # Skip Voucher Type / Invoice Type etc. when looking for invoice numbers
+            if inv_like and any(tok in c for tok in skip_tokens) and not any(
+                x in c for x in ('no', 'num', 'number', 'inum', 'ref')
+            ):
+                continue
+            # Score: exact match >> starts with kw >> contains kw; longer kw better
+            if c == kw_l:
+                score = 1000 + len(kw_l)
+            elif c.startswith(kw_l) or c.endswith(kw_l):
+                score = 500 + len(kw_l) * 2 - abs(len(c) - len(kw_l))
+            else:
+                score = 100 + len(kw_l) * 2 - abs(len(c) - len(kw_l))
+            # Prefer columns with no/num/number for invoice search
+            if inv_like and any(x in c for x in ('no', 'num', 'number', 'inum')):
+                score += 50
+            if score > best_score:
+                best_score = score
+                best = cols[i]
+    return best
 
 def pick(label, cols, kws, key, optional=False):
     opts = (['-- None --'] if optional else []) + cols
@@ -1605,7 +1653,7 @@ def render_sales():
 K_BOOKS = {
     'gstin': ['gstin', 'gstin/uin', 'ctin'],
     'party': ['party', 'name', 'supplier', 'ledger', 'particulars', 'trade'],
-    'inv': ['invoice', 'inv no', 'bill no', 'voucher', 'vch no', 'reference'],
+    'inv': ['invoice no', 'invoice number', 'inv no', 'bill no', 'voucher no', 'vch no', 'voucher number', 'reference no', 'ref no', 'inum'],
     'date': ['date', 'dt', 'voucher date'],
     'cgst': ['cgst', 'central', 'central tax'],
     'sgst': ['sgst', 'utgst', 'state', 'state/ut'],
@@ -1672,7 +1720,7 @@ def render_input_reconciliation():
             K2B = {
                 'gstin': ['gstin', 'supplier gstin', 'ctin'],
                 'party': ['party', 'name', 'supplier', 'trade', 'trdnm', 'cname'],
-                'inv': ['invoice', 'inv no', 'inum'],
+                'inv': ['invoice no', 'invoice number', 'inv no', 'inum', 'invoice'],
                 'date': ['date', 'dt', 'inv date'],
                 'taxable': ['taxable', 'taxable value'],
                 'igst': ['igst', 'integrated', 'iamt'],
@@ -1867,7 +1915,7 @@ with tab1:
         K = {
             'gstin': ['gstin', 'supplier gstin', 'ctin'],
             'party': ['party', 'name', 'supplier', 'trade', 'trdnm', 'cname', 'customer'],
-            'inv': ['invoice', 'inv no', 'bill no', 'inum'],
+            'inv': ['invoice no', 'invoice number', 'inv no', 'bill no', 'inum', 'invoice'],
             'date': ['date', 'dt', 'inv date'],
             'taxable': ['taxable', 'taxable value'],
             'igst': ['igst', 'integrated', 'iamt'],
@@ -1970,6 +2018,6 @@ with tab2:
     """)
 with tab3:
     st.markdown("### About Jarvis Ultra")
-    st.markdown("- **Version:** 4.7 Final (Mode 3 safe cols + auto tax-heads + blank-inv nan + no skip)")
+    st.markdown("- **Version:** 4.8 Final (fix Voucher Type mis-mapped as Invoice No)")
     st.markdown("---")
     st.caption("Jarvis Ultra • (powerful reconciliation platform)")
