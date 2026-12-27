@@ -4,11 +4,12 @@ Jarvis Ultra (Powerful Reconciliation Platform) — v4.6 Final
 Modes:
 1. Purchase Register vs GSTR-2B — untouched
 2. Sales Register vs GSTR-1 B2B — untouched
-3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — Mode 1 jaisa:
-   - GSTIN compulsory (optional nahi)
-   - Blank invoice no wale rows Amount Fallback jaisa match (GSTIN, taxable, CGST/SGST/IGST, date, party name)
-   - Blank cell me 'nan', status Invoice No Mismatch
-   - Koi row skip nahi
+3. Input Reconciliation (Books CGST/SGST/IGST vs GSTR-2B) — Mode 1 style:
+   - GSTIN compulsory
+   - Blank invoice no rows match via Amount Fallback (GSTIN, taxable, CGST/SGST/IGST, date, party name)
+   - Blank cell shows 'nan', status Invoice No Mismatch
+   - No row skipped
+   - Safe access for 'gstin' column
 """
 
 import streamlit as st
@@ -101,7 +102,10 @@ def calculate_date_diff_days(d1, d2):
 
 def normalize_df(df, mapping):
     result = pd.DataFrame(index=df.index)
-    result['gstin'] = df[mapping['gstin']].apply(clean_gstin)
+    if mapping.get('gstin') and mapping['gstin'] in df.columns:
+        result['gstin'] = df[mapping['gstin']].apply(clean_gstin)
+    else:
+        result['gstin'] = ""
     if mapping.get('party_name'):
         result['party_name'] = df[mapping['party_name']].astype(str).str.strip().replace({'nan': '', 'None': ''})
     else:
@@ -405,7 +409,7 @@ def compute_itc(matched, missing, extra):
     return books, gstr, itc
 
 # ============================================================
-# INPUT RECONCILIATION — MODE 3 (GSTIN COMPULSORY, MODE 1 JAISA)
+# INPUT RECONCILIATION — MODE 3 (SAFE ACCESS + 'nan' DISPLAY)
 # ============================================================
 INPUT_MATCH_COLS = [
     'Status', 'GSTIN (2B)', 'GSTIN (Books)', 'Party Name',
@@ -425,10 +429,10 @@ def _preserve_inv_raw(val):
 
 def normalize_books_tax(df, mapping):
     out = pd.DataFrame(index=df.index)
-    if mapping.get('gstin'):
+    if mapping.get('gstin') and mapping['gstin'] in df.columns:
         out['gstin'] = df[mapping['gstin']].apply(clean_gstin)
     else:
-        out['gstin'] = ''   # GSTIN compulsory — blank GSTIN rows will show as 'GSTIN Missing'
+        out['gstin'] = ''
     out['party_name'] = df[mapping['party_name']].astype(str).str.strip().replace({'nan': '', 'None': ''}) if mapping.get('party_name') else ''
     if mapping.get('invoice_no'):
         out['invoice_no_raw'] = df[mapping['invoice_no']].apply(_preserve_inv_raw)
@@ -447,13 +451,14 @@ def normalize_books_tax(df, mapping):
     return out
 
 def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, date_tol=3, ignore_date=False, active_heads=('cgst', 'sgst', 'igst')):
-    """
-    MODE 3 — GSTIN compulsory. Blank invoice no wale rows Amount Fallback jaisa match.
-    """
     tol = amount_tolerance
     eff_date_tol = None if ignore_date else int(date_tol)
     books = books_df.copy()
     gstr = gstr_df.copy()
+    if 'gstin' not in books.columns:
+        books['gstin'] = ''
+    if 'gstin' not in gstr.columns:
+        gstr['gstin'] = ''
     books['_total_tax'] = (books['igst'] + books['cgst'] + books['sgst']).round(2)
     gstr['_total_tax'] = (gstr['igst'] + gstr['cgst'] + gstr['sgst']).round(2)
 
@@ -502,7 +507,6 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
         cands = gstr[(~gstr.index.isin(matched_2b)) & (gstr['gstin'] == b['gstin'])]
         for g_idx, g in cands.iterrows():
             if amounts_equal(b, g) and date_ok(b['parsed_date'], g['parsed_date']):
-                # Party name check (fuzzy >= 75) — jab dono me party name ho
                 party_ok = (
                     not b['party_name'] or not g['party_name']
                     or fuzz.ratio(b['party_name'].lower(), g['party_name'].lower()) >= 75
@@ -613,9 +617,6 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
         order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice No Mismatch': 3, 'Date Mismatch': 4}
         matched_df['_o'] = matched_df['Status'].map(order).fillna(9)
         matched_df = matched_df.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
-
-    # GSTIN Missing rows (Books me GSTIN blank) — alag se Missing in 2B me
-    gstin_missing_books = books[(books['gstin'] == '') & (~books.index.isin(matched_books))].copy()
 
     miss_2b = books[~books.index.isin(matched_books)].copy()
     miss_2b_inv = miss_2b['invoice_no_raw'].apply(_preserve_inv_raw)
@@ -1542,7 +1543,7 @@ def render_input_reconciliation():
     st.subheader("🔍 Input Reconciliation (CGST / SGST / IGST) vs GSTR-2B")
     st.caption(
         "Books file: 1 combined sheet OR 2 sheets (Sheet 1 = CGST+SGST, Sheet 2 = IGST) OR 3 sheets. "
-        "GSTIN compulsory. Blank invoice no wale rows Amount Fallback jaisa match (GSTIN, taxable, CGST/SGST/IGST, date, party name) — 'nan' display, status Invoice No Mismatch."
+        "GSTIN compulsory. Blank invoice no rows match via Amount Fallback — 'nan' display, status Invoice No Mismatch."
     )
     c1, c2 = st.columns(2)
     with c1:
@@ -1583,7 +1584,7 @@ def render_input_reconciliation():
         with mc1:
             st.markdown("**Books columns**")
             maps_b = {
-                'gstin': pick("GSTIN", bc, K_BOOKS['gstin'], "b_gstin"),  # GSTIN compulsory
+                'gstin': pick("GSTIN", bc, K_BOOKS['gstin'], "b_gstin"),
                 'party_name': none_if(pick("Party / Ledger Name (optional)", bc, K_BOOKS['party'], "b_party", True)),
                 'invoice_no': none_if(pick("Invoice / Voucher No (optional)", bc, K_BOOKS['inv'], "b_inv", True)),
                 'date': none_if(pick("Date", bc, K_BOOKS['date'], "b_date", True)),
@@ -1723,7 +1724,7 @@ def render_input_reconciliation():
                             'Total Tax': mb['total_tax'],
                         }).reset_index(drop=True)
                     else:
-                        st.error("Books file me kam se kam 1 sheet honi chahiye.")
+                        st.error("Books file must have at least 1 sheet.")
                         return
 
                     counts = books_2b_counts(matched_b, missing_in_2b, missing_in_books)
@@ -1968,7 +1969,7 @@ with tab2:
     ### Jarvis Ultra Reconciliation Guide
     - **Mode 1 (Purchase vs GSTR-2B):** Zero-drop matching; blank/deleted Books invoice numbers pair side-by-side with `Invoice No Mismatch`.
     - **Mode 2 (Sales vs GSTR-1):** Untouched.
-    - **Mode 3 (Input Reconciliation):** GSTIN compulsory; blank invoice no wale rows Amount Fallback jaisa match (GSTIN, taxable, CGST/SGST/IGST, date, party name) — `nan` display, status `Invoice No Mismatch`.
+    - **Mode 3 (Input Reconciliation):** GSTIN compulsory; blank invoice no rows match via Amount Fallback (GSTIN, taxable, CGST/SGST/IGST, date, party name) — `nan` display, status `Invoice No Mismatch`.
     """)
 with tab3:
     st.markdown("### About Jarvis Ultra")
