@@ -1,5 +1,5 @@
 """
-Jarvis Ultra (Powerful Reconciliation Platform) — v4.8 Final
+Jarvis Ultra (Powerful Reconciliation Platform) — v4.9 Final
 --------------------------------------------------
 Modes:
 1. Purchase Register vs GSTR-2B — untouched
@@ -480,6 +480,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
     - GSTIN compulsory for matching
     - Blank invoice no → never skipped; shown as 'nan'; status Invoice No Mismatch
     - Side-by-side GSTIN (Books) / GSTIN (2B)
+    - Duplicate GSTIN+Invoice No in Books → status Duplicate Invoice (first kept for match)
     - Amount Fallback uses GSTIN + taxable + tax heads + date + party
     """
     tol = amount_tolerance
@@ -548,9 +549,32 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
 
     matched_books, matched_2b, pairs = set(), set(), []
 
-    # STEP 1: Exact GSTIN + Invoice No (both non-blank)
+    # ----- Duplicate detection (Mode 1 style): GSTIN + normalized invoice no -----
+    # First row kept for matching; rest marked Duplicate Invoice (not matched to 2B)
+    duplicate_books_idxs = set()
+    dup_ref = {}  # dup_idx -> first invoice_no_raw for label
+    _seen_dup = {}
+    for b_idx, b in books.iterrows():
+        inv_m = str(b.get('invoice_no_match', '') or '').strip()
+        gst = str(b.get('gstin', '') or '').strip()
+        if not gst or not inv_m or inv_m in ('0',):
+            continue
+        # skip pure blank/nan invoice rows for dup key
+        inv_raw = str(b.get('invoice_no_raw', '') or '').strip().lower()
+        if inv_raw in ('', 'nan', 'none'):
+            continue
+        dkey = f"{gst}|{inv_m}"
+        if dkey in _seen_dup:
+            duplicate_books_idxs.add(b_idx)
+            dup_ref[b_idx] = _seen_dup[dkey]
+        else:
+            _seen_dup[dkey] = b.get('invoice_no_raw', inv_m)
+
+    # STEP 1: Exact GSTIN + Invoice No (both non-blank; skip duplicates)
     b_key = {}
     for b_idx, b in books.iterrows():
+        if b_idx in duplicate_books_idxs:
+            continue
         if b['gstin'] and b['invoice_no_clean']:
             b_key.setdefault(f"{b['gstin']}|{b['invoice_no_clean']}", []).append(b_idx)
     g_key = {}
@@ -568,7 +592,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
 
     # STEP 2: Same GSTIN + Amount + Date (+ party) — blank inv allowed (Amount Fallback)
     for b_idx, b in books.iterrows():
-        if b_idx in matched_books or not b['gstin']:
+        if b_idx in matched_books or b_idx in duplicate_books_idxs or not b['gstin']:
             continue
         cands = gstr[(~gstr.index.isin(matched_2b)) & (gstr['gstin'] == b['gstin'])]
         for g_idx, g in cands.iterrows():
@@ -586,7 +610,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
 
     # STEP 3: Same Invoice No + Amount (different GSTIN)
     for b_idx, b in books.iterrows():
-        if b_idx in matched_books or not b['gstin']:
+        if b_idx in matched_books or b_idx in duplicate_books_idxs or not b['gstin']:
             continue
         if not b['invoice_no_clean']:
             continue
@@ -602,7 +626,7 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
 
     # STEP 4: Amount + Date only (different GSTIN)
     for b_idx, b in books.iterrows():
-        if b_idx in matched_books or not b['gstin']:
+        if b_idx in matched_books or b_idx in duplicate_books_idxs or not b['gstin']:
             continue
         cands = gstr[(~gstr.index.isin(matched_2b)) & (gstr['gstin'] != b['gstin'])]
         for g_idx, g in cands.iterrows():
@@ -677,16 +701,48 @@ def books_2b_match(books_df, gstr_df, amount_tolerance=2.0, fuzzy_threshold=88, 
             'Warning': warn,
         })
 
+    # Append duplicate Books rows (Mode 1 style — not paired with 2B)
+    for b_idx in sorted(duplicate_books_idxs):
+        b = books.loc[b_idx]
+        ref = dup_ref.get(b_idx, b.get('invoice_no_raw', ''))
+        inv_books_out = b['invoice_no_raw'] if str(b['invoice_no_raw']).strip().lower() not in ('', 'none') else 'nan'
+        matched_rows.append({
+            'Status': 'Duplicate Invoice',
+            'GSTIN (2B)': '',
+            'GSTIN (Books)': b['gstin'],
+            'Party Name': _party_str(b.get('party_name', '')),
+            'Invoice No (2B)': '',
+            'Invoice No (Books)': inv_books_out,
+            'Invoice Date (2B)': '',
+            'Invoice Date (Books)': b.get('invoice_date', ''),
+            'Taxable (2B)': 0.0,
+            'Taxable (Books)': b.get('taxable', 0.0),
+            'IGST (2B)': 0.0,
+            'CGST (2B)': 0.0,
+            'SGST (2B)': 0.0,
+            'IGST (Books)': b.get('igst', 0.0),
+            'CGST (Books)': b.get('cgst', 0.0),
+            'SGST (Books)': b.get('sgst', 0.0),
+            'Total Tax (2B)': 0.0,
+            'Total Tax (Books)': round(float(b.get('igst', 0) or 0) + float(b.get('cgst', 0) or 0) + float(b.get('sgst', 0) or 0), 2),
+            'Tax Diff': round(float(b.get('_total_tax', 0) or 0), 2),
+            'Fuzzy Score': 0,
+            'Warning': f'Duplicate of {ref}',
+        })
+        matched_books.add(b_idx)  # so they don't appear in missing_in_2b
+
     matched_df = pd.DataFrame(matched_rows)
     if matched_df.empty:
         matched_df = pd.DataFrame(columns=INPUT_MATCH_COLS)
     else:
-        # keep only known columns order
         for c in INPUT_MATCH_COLS:
             if c not in matched_df.columns:
                 matched_df[c] = '' if c in ('Status', 'Warning', 'Party Name') else (0 if 'Tax' in c or 'Score' in c else '')
         matched_df = matched_df[INPUT_MATCH_COLS]
-        order = {'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2, 'Invoice No Mismatch': 3, 'Date Mismatch': 4}
+        order = {
+            'Exact Match': 0, 'Value Mismatch': 1, 'GSTIN Mismatch': 2,
+            'Invoice No Mismatch': 3, 'Date Mismatch': 4, 'Duplicate Invoice': 5,
+        }
         matched_df['_o'] = matched_df['Status'].map(order).fillna(9)
         matched_df = matched_df.sort_values('_o').drop(columns=['_o']).reset_index(drop=True)
 
@@ -731,6 +787,7 @@ def books_2b_counts(matched, missing_in_2b, missing_in_books):
         'gstin': g('GSTIN Mismatch'),
         'inv_corr': g('Invoice No Mismatch'),
         'date': g('Date Mismatch'),
+        'dup': g('Duplicate Invoice'),
         'missing_in_2b': len(missing_in_2b),
         'missing_in_books': len(missing_in_books),
     }
@@ -1795,11 +1852,12 @@ def render_input_reconciliation():
             a[1].metric("Exact", c['exact'])
             a[2].metric("🔴 Missing in 2B", c['missing_in_2b'])
             a[3].metric("🟡 Missing in Books", c['missing_in_books'])
-            b = st.columns(4)
+            b = st.columns(5)
             b[0].metric("Value Mismatch", c['value'])
             b[1].metric("GSTIN Mismatch", c['gstin'])
             b[2].metric("Invoice No Mismatch", c['inv_corr'])
             b[3].metric("Date Mismatch", c['date'])
+            b[4].metric("♊ Duplicate", c.get('dup', 0))
             st.download_button(
                 label="📥 Download Input Reconciliation Excel",
                 data=to_excel_books_2b(res['matched'], res['missing_in_2b'], res['missing_in_books'], res['tol'], res['date_tol'], res['ignore_date']),
@@ -2018,6 +2076,6 @@ with tab2:
     """)
 with tab3:
     st.markdown("### About Jarvis Ultra")
-    st.markdown("- **Version:** 4.8 Final (fix Voucher Type mis-mapped as Invoice No)")
+    st.markdown("- **Version:** 4.9 Final (Mode 3 Duplicate Invoice logic like Mode 1)")
     st.markdown("---")
     st.caption("Jarvis Ultra • (powerful reconciliation platform)")
